@@ -1,0 +1,5 @@
+[package]
+name = "blackengine-media-devices"
+version = "0.1.0"
+entry = "src/MediaDevices.wang"
+description = "Pure device identities, session lifecycle, and bounded media contracts"

@@ -1,0 +1,290 @@
+// Pure contracts; no device enumeration, capture, system permissions or native calls.
+pub struct DeviceIdentity {
+    Provider: string;
+    Identifier: string;
+    Generation: int64;
+}
+
+pub struct DevicePermissionLease {
+    Owner: int64;
+    Device: DeviceIdentity;
+    Serial: int64;
+}
+
+pub struct DeviceSession {
+    Owner: int64;
+    Device: DeviceIdentity;
+    Serial: int64;
+    State: int32;
+}
+
+pub struct VideoFormat {
+    Width: int32;
+    Height: int32;
+    PixelFormat: int32;
+    Stride: int64;
+    ByteCount: int64;
+}
+
+pub struct VideoFrame {
+    Format: VideoFormat;
+    TimestampNanoseconds: int64;
+    Sequence: int64;
+    Bytes: bytes;
+}
+
+pub struct AudioFormat {
+    SampleRate: int32;
+    Channels: int32;
+    SampleFormat: int32;
+    FramesPerBlock: int32;
+    ByteCount: int64;
+}
+
+pub struct AudioBlock {
+    Format: AudioFormat;
+    TimestampNanoseconds: int64;
+    Sequence: int64;
+    Bytes: bytes;
+}
+
+pub fn IsValidDevice(device: DeviceIdentity) -> bool {
+    return device.Provider.Len() > 0 && device.Provider.Len() <= 128 &&
+        device.Identifier.Len() > 0 && device.Identifier.Len() <= 256 &&
+        device.Generation > 0;
+}
+
+pub fn SameDevice(left: DeviceIdentity, right: DeviceIdentity) -> bool {
+    return IsValidDevice(left) && IsValidDevice(right) &&
+        left.Provider == right.Provider && left.Identifier == right.Identifier &&
+        left.Generation == right.Generation;
+}
+
+// PixelFormat: 1 Gray8, 2 RGBA8, 3 BGRA8. Packed plane only.
+pub fn IsValidVideoFormat(format: VideoFormat) -> bool {
+    if (format.Width < 1 || format.Width > 16384 ||
+        format.Height < 1 || format.Height > 16384) { return false; }
+    var bytesPerPixel: int64 = 0;
+    if (format.PixelFormat == 1) { bytesPerPixel = 1; }
+    if (format.PixelFormat == 2 || format.PixelFormat == 3) { bytesPerPixel = 4; }
+    if (bytesPerPixel == 0) { return false; }
+    // Divide first so an attacker-controlled stride never overflows multiplication.
+    const maximum: int64 = 67108864;
+    if (format.Stride < (format.Width as int64) * bytesPerPixel ||
+        format.Stride > maximum / (format.Height as int64)) { return false; }
+    return format.ByteCount == format.Stride * (format.Height as int64);
+}
+
+pub fn IsValidVideoFrame(frame: VideoFrame) -> bool {
+    return IsValidVideoFormat(frame.Format) && frame.TimestampNanoseconds >= 0 &&
+        frame.Sequence > 0 && (frame.Bytes.Len() as int64) == frame.Format.ByteCount;
+}
+
+// SampleFormat: 1 interleaved PCM16LE, 2 interleaved Float32LE.
+pub fn IsValidAudioFormat(format: AudioFormat) -> bool {
+    if (format.SampleRate < 8000 || format.SampleRate > 192000 ||
+        format.Channels < 1 || format.Channels > 8 ||
+        format.FramesPerBlock < 1 || format.FramesPerBlock > 8192) { return false; }
+    var bytesPerSample: int64 = 0;
+    if (format.SampleFormat == 1) { bytesPerSample = 2; }
+    if (format.SampleFormat == 2) { bytesPerSample = 4; }
+    return bytesPerSample != 0 &&
+        format.ByteCount == (format.Channels as int64) *
+            (format.FramesPerBlock as int64) * bytesPerSample;
+}
+
+pub fn IsValidAudioBlock(block: AudioBlock) -> bool {
+    return IsValidAudioFormat(block.Format) && block.TimestampNanoseconds >= 0 &&
+        block.Sequence > 0 && (block.Bytes.Len() as int64) == block.Format.ByteCount;
+}
+
+// Copy at an explicit ownership boundary only. No retained borrowed carrier,
+// implicit allocation, or hidden callback in validation/registry operations.
+pub fn CopyMediaBytes(source: bytes) -> bytes {
+    if (source.Len() > 67108864) { Panic("Media byte copy exceeds 64 MiB"); }
+    const result = Bytes.New(source.Len());
+    var index: int32 = 0;
+    while (index < source.Len()) {
+        result[index] = source[index];
+        index += 1;
+    }
+    return result;
+}
+
+// Single owner mock only. Owner ids must be distinct in a simulated application.
+// Lease structs are receipts, not cryptographic capabilities or OS permission.
+pub class MockDeviceRegistry {
+    private Owner: int64;
+    private Provider: string;
+    private Identifier: string;
+    private Kind: int32;
+    private CurrentGeneration: int64;
+    private NextSerial: int64;
+    private PermissionSerial: int64;
+    private ActiveSerial: int64;
+    private ActiveState: int32;
+    private LastSequence: int64;
+    private LastTimestamp: int64;
+
+    fn Identity() -> DeviceIdentity {
+        return new DeviceIdentity {
+            Provider: self.Provider, Identifier: self.Identifier,
+            Generation: self.CurrentGeneration
+        };
+    }
+
+    fn IsReady() -> bool {
+        return self.Owner > 0 && self.Kind >= 1 && self.Kind <= 3 &&
+            IsValidDevice(self.Identity());
+    }
+
+    pub fn RegistryOwner() -> int64 { return self.Owner; }
+
+    fn NextIdentity() -> int64 {
+        // Explicit exhaustion; never recycle a live or retired serial.
+        if (self.NextSerial >= 9223372036854775807) { return 0; }
+        self.NextSerial += 1;
+        return self.NextSerial;
+    }
+
+    fn Lease(serial: int64) -> DevicePermissionLease {
+        return new DevicePermissionLease {
+            Owner: self.Owner, Device: self.Identity(), Serial: serial
+        };
+    }
+
+    fn Session(serial: int64, state: int32) -> DeviceSession {
+        return new DeviceSession {
+            Owner: self.Owner, Device: self.Identity(), Serial: serial, State: state
+        };
+    }
+
+    pub fn Grant() -> DevicePermissionLease {
+        if (!self.IsReady()) { return self.Lease(0); }
+        if (self.PermissionSerial == 0) { self.PermissionSerial = self.NextIdentity(); }
+        return self.Lease(self.PermissionSerial);
+    }
+
+    pub fn IsPermissionValid(lease: DevicePermissionLease) -> bool {
+        return self.IsReady() && lease.Owner == self.Owner && lease.Serial > 0 &&
+            lease.Serial == self.PermissionSerial && SameDevice(lease.Device, self.Identity());
+    }
+
+    pub fn PermissionKind(lease: DevicePermissionLease) -> int32 {
+        if (!self.IsPermissionValid(lease)) { return 0; }
+        return self.Kind;
+    }
+
+    pub fn SessionState(session: DeviceSession) -> int32 {
+        if (!self.IsReady() || session.Owner != self.Owner || session.Serial <= 0 ||
+            session.Serial != self.ActiveSerial || !SameDevice(session.Device, self.Identity())) {
+            return 0;
+        }
+        return self.ActiveState;
+    }
+
+    pub fn IsSessionValid(session: DeviceSession) -> bool {
+        const state = self.SessionState(session);
+        return self.PermissionSerial > 0 && state >= 1 && state <= 3;
+    }
+
+    pub fn SessionKind(session: DeviceSession) -> int32 {
+        if (!self.IsSessionValid(session)) { return 0; }
+        return self.Kind;
+    }
+
+    pub fn Open(lease: DevicePermissionLease) -> DeviceSession {
+        if (!self.IsPermissionValid(lease) ||
+            (self.ActiveState >= 1 && self.ActiveState <= 3)) {
+            return self.Session(0, 0);
+        }
+        const serial = self.NextIdentity();
+        if (serial == 0) { return self.Session(0, 0); }
+        self.ActiveSerial = serial;
+        self.ActiveState = 1;
+        self.LastSequence = 0;
+        self.LastTimestamp = -1;
+        return self.Session(serial, 1);
+    }
+
+    pub fn Start(session: DeviceSession) -> bool {
+        if (!self.IsSessionValid(session) ||
+            (self.ActiveState != 1 && self.ActiveState != 3)) { return false; }
+        self.ActiveState = 2;
+        return true;
+    }
+
+    pub fn Pause(session: DeviceSession) -> bool {
+        if (!self.IsSessionValid(session) || self.ActiveState != 2) { return false; }
+        self.ActiveState = 3;
+        return true;
+    }
+
+    pub fn Stop(session: DeviceSession) -> bool {
+        if (!self.IsSessionValid(session) ||
+            (self.ActiveState != 2 && self.ActiveState != 3)) { return false; }
+        self.ActiveState = 1;
+        return true;
+    }
+
+    pub fn Close(session: DeviceSession) -> bool {
+        if (!self.IsSessionValid(session)) { return false; }
+        self.ActiveState = 4;
+        self.LastSequence = 0;
+        self.LastTimestamp = -1;
+        return true;
+    }
+
+    pub fn Revoke(lease: DevicePermissionLease) -> bool {
+        if (!self.IsPermissionValid(lease)) { return false; }
+        self.PermissionSerial = 0;
+        if (self.ActiveState >= 1 && self.ActiveState <= 3) { self.ActiveState = 5; }
+        self.LastSequence = 0;
+        self.LastTimestamp = -1;
+        return true;
+    }
+
+    pub fn AdvanceGeneration() -> bool {
+        if (!self.IsReady() || self.CurrentGeneration >= 9223372036854775807) {
+            return false;
+        }
+        self.CurrentGeneration += 1;
+        self.PermissionSerial = 0;
+        self.ActiveSerial = 0;
+        self.ActiveState = 0;
+        self.LastSequence = 0;
+        self.LastTimestamp = -1;
+        return true;
+    }
+
+    fn AcceptPosition(sequence: int64, timestamp: int64) -> bool {
+        if (sequence <= self.LastSequence || timestamp < self.LastTimestamp) { return false; }
+        self.LastSequence = sequence;
+        self.LastTimestamp = timestamp;
+        return true;
+    }
+
+    pub fn AcceptVideoFrame(session: DeviceSession, frame: VideoFrame) -> bool {
+        if (self.SessionKind(session) != 1 || self.ActiveState != 2 ||
+            !IsValidVideoFrame(frame)) { return false; }
+        return self.AcceptPosition(frame.Sequence, frame.TimestampNanoseconds);
+    }
+
+    pub fn AcceptAudioBlock(session: DeviceSession, block: AudioBlock) -> bool {
+        const kind = self.SessionKind(session);
+        if ((kind != 2 && kind != 3) || self.ActiveState != 2 ||
+            !IsValidAudioBlock(block)) { return false; }
+        return self.AcceptPosition(block.Sequence, block.TimestampNanoseconds);
+    }
+}
+
+// DeviceKind: 1 Camera; 2 AudioInput; 3 AudioOutput. Invalid configuration
+// yields a registry that can never grant a lease or create a live session.
+pub fn CreateMockDeviceRegistry(owner: int64, device: DeviceIdentity, kind: int32) -> MockDeviceRegistry {
+    return new MockDeviceRegistry {
+        Owner: owner, Provider: device.Provider, Identifier: device.Identifier,
+        CurrentGeneration: device.Generation, Kind: kind, NextSerial: 0,
+        PermissionSerial: 0, ActiveSerial: 0, ActiveState: 0,
+        LastSequence: 0, LastTimestamp: -1
+    };
+}

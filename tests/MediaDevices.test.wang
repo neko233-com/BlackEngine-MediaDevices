@@ -1,0 +1,197 @@
+import "../src/MediaDevices.wang" as MediaDevices;
+
+fn CameraIdentity(generation: int64) -> MediaDevices.DeviceIdentity {
+    return new MediaDevices.DeviceIdentity {
+        Provider: "MockCamera", Identifier: "CameraA", Generation: generation
+    };
+}
+
+fn SmallVideo() -> MediaDevices.VideoFormat {
+    return new MediaDevices.VideoFormat {
+        Width: 2, Height: 2, PixelFormat: 2, Stride: 12, ByteCount: 24
+    };
+}
+
+fn SmallAudio() -> MediaDevices.AudioFormat {
+    return new MediaDevices.AudioFormat {
+        SampleRate: 48000, Channels: 2, SampleFormat: 1, FramesPerBlock: 2, ByteCount: 8
+    };
+}
+
+@Test
+fn InvalidAndStaleIdentity() {
+    Assert(MediaDevices.IsValidDevice(CameraIdentity(1)));
+    Assert(!MediaDevices.IsValidDevice(CameraIdentity(0)));
+    Assert(!MediaDevices.SameDevice(CameraIdentity(1), CameraIdentity(2)));
+    Assert(MediaDevices.SameDevice(CameraIdentity(2), CameraIdentity(2)));
+}
+
+@Test
+fn InvalidConfigurationCannotGrant() {
+    const owner = MediaDevices.CreateMockDeviceRegistry(0, CameraIdentity(1), 1);
+    const kind = MediaDevices.CreateMockDeviceRegistry(1, CameraIdentity(1), 4);
+    AssertEq(owner.Grant().Serial, 0);
+    AssertEq(kind.Grant().Serial, 0);
+}
+
+@Test
+fn ForeignLeaseAndSessionRefusedBeforeEffect() {
+    const first = MediaDevices.CreateMockDeviceRegistry(1, CameraIdentity(1), 1);
+    const second = MediaDevices.CreateMockDeviceRegistry(2, CameraIdentity(1), 1);
+    const lease = first.Grant();
+    const otherLease = second.Grant();
+    AssertEq(lease.Serial, otherLease.Serial);
+    Assert(!second.IsPermissionValid(lease));
+    AssertEq(second.Open(lease).Serial, 0);
+    const session = first.Open(lease);
+    const otherSession = second.Open(otherLease);
+    AssertEq(session.Serial, otherSession.Serial);
+    Assert(!second.Start(session));
+    AssertEq(second.SessionState(otherSession), 1);
+}
+
+@Test
+fn LifecycleUsesOwnerStateNotReceipt() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(1, CameraIdentity(1), 1);
+    const lease = registry.Grant();
+    const session = registry.Open(lease);
+    AssertEq(session.State, 1);
+    Assert(!registry.Pause(session));
+    Assert(registry.Start(session));
+    AssertEq(registry.SessionState(session), 2);
+    Assert(!registry.Start(session));
+    Assert(registry.Pause(session));
+    Assert(registry.Start(session));
+    Assert(registry.Stop(session));
+    AssertEq(registry.SessionState(session), 1);
+    Assert(registry.Close(session));
+    AssertEq(registry.SessionState(session), 4);
+    Assert(!registry.IsSessionValid(session));
+    Assert(!registry.Start(session));
+}
+
+@Test
+fn BusyOpenDoesNotClosePriorSession() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(1), 1);
+    const lease = registry.Grant();
+    const session = registry.Open(lease);
+    Assert(registry.Start(session));
+    AssertEq(registry.Open(lease).Serial, 0);
+    AssertEq(registry.SessionState(session), 2);
+    Assert(registry.Close(session));
+    const next = registry.Open(lease);
+    Assert(next.Serial > session.Serial);
+    AssertEq(registry.SessionState(session), 0);
+    AssertEq(registry.SessionState(next), 1);
+}
+
+@Test
+fn RevokeAndRegrantCannotResurrect() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(1), 1);
+    const lease = registry.Grant();
+    const session = registry.Open(lease);
+    Assert(registry.Start(session));
+    Assert(registry.Revoke(lease));
+    AssertEq(registry.SessionState(session), 5);
+    Assert(!registry.IsSessionValid(session));
+    Assert(!registry.IsPermissionValid(lease));
+    AssertEq(registry.Open(lease).Serial, 0);
+    const renewed = registry.Grant();
+    Assert(renewed.Serial > lease.Serial);
+    AssertEq(registry.PermissionKind(renewed), 1);
+    Assert(!registry.Start(session));
+}
+
+@Test
+fn HotplugInvalidatesGeneration() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(1), 1);
+    const oldLease = registry.Grant();
+    const oldSession = registry.Open(oldLease);
+    Assert(registry.AdvanceGeneration());
+    AssertEq(registry.SessionState(oldSession), 0);
+    Assert(!registry.IsPermissionValid(oldLease));
+    const lease = registry.Grant();
+    AssertEq(lease.Device.Generation, 2);
+    Assert(registry.Open(lease).Serial > oldSession.Serial);
+}
+
+@Test
+fn PackedVideoGeometryAndOverflow() {
+    Assert(MediaDevices.IsValidVideoFormat(SmallVideo()));
+    const shortRow = new MediaDevices.VideoFormat {
+        Width: 2, Height: 2, PixelFormat: 2, Stride: 7, ByteCount: 14
+    };
+    const overflow = new MediaDevices.VideoFormat {
+        Width: 1, Height: 2, PixelFormat: 1, Stride: 9223372036854775807, ByteCount: 0
+    };
+    const unknown = new MediaDevices.VideoFormat {
+        Width: 1, Height: 1, PixelFormat: 99, Stride: 1, ByteCount: 1
+    };
+    Assert(!MediaDevices.IsValidVideoFormat(shortRow));
+    Assert(!MediaDevices.IsValidVideoFormat(overflow));
+    Assert(!MediaDevices.IsValidVideoFormat(unknown));
+}
+
+@Test
+fn VideoMonotonicityAndPause() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(1), 1);
+    const session = registry.Open(registry.Grant());
+    const good = new MediaDevices.VideoFrame {
+        Format: SmallVideo(), TimestampNanoseconds: 10, Sequence: 1, Bytes: Bytes.New(24)
+    };
+    Assert(!registry.AcceptVideoFrame(session, good));
+    Assert(registry.Start(session));
+    Assert(registry.AcceptVideoFrame(session, good));
+    Assert(!registry.AcceptVideoFrame(session, good));
+    const backwards = new MediaDevices.VideoFrame {
+        Format: SmallVideo(), TimestampNanoseconds: 9, Sequence: 2, Bytes: Bytes.New(24)
+    };
+    Assert(!registry.AcceptVideoFrame(session, backwards));
+    const next = new MediaDevices.VideoFrame {
+        Format: SmallVideo(), TimestampNanoseconds: 10, Sequence: 2, Bytes: Bytes.New(24)
+    };
+    Assert(registry.Pause(session));
+    Assert(!registry.AcceptVideoFrame(session, next));
+    Assert(registry.Start(session));
+    Assert(registry.AcceptVideoFrame(session, next));
+}
+
+@Test
+fn AudioGeometryWrongCarrierAndDirection() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(1), 2);
+    const session = registry.Open(registry.Grant());
+    Assert(registry.Start(session));
+    AssertEq(registry.SessionKind(session), 2);
+    Assert(MediaDevices.IsValidAudioFormat(SmallAudio()));
+    const bad = new MediaDevices.AudioBlock {
+        Format: SmallAudio(), TimestampNanoseconds: 0, Sequence: 1, Bytes: Bytes.New(7)
+    };
+    const good = new MediaDevices.AudioBlock {
+        Format: SmallAudio(), TimestampNanoseconds: 0, Sequence: 1, Bytes: Bytes.New(8)
+    };
+    const video = new MediaDevices.VideoFrame {
+        Format: SmallVideo(), TimestampNanoseconds: 0, Sequence: 1, Bytes: Bytes.New(24)
+    };
+    Assert(!registry.AcceptAudioBlock(session, bad));
+    Assert(!registry.AcceptVideoFrame(session, video));
+    Assert(registry.AcceptAudioBlock(session, good));
+    Assert(!registry.AcceptAudioBlock(session, good));
+}
+
+@Test
+fn OwnedCopyDoesNotAliasCallerBuffer() {
+    const source = Bytes.New(2);
+    source[0] = 42;
+    const copy = MediaDevices.CopyMediaBytes(source);
+    source[0] = 7;
+    AssertEq(copy[0], 42);
+    AssertEq(source[0], 7);
+}
+
+@Test
+fn MaximumGenerationDoesNotWrap() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(9223372036854775807), 1);
+    const lease = registry.Grant();
+    Assert(!registry.AdvanceGeneration());
+    Assert(registry.IsPermissionValid(lease));
+}
