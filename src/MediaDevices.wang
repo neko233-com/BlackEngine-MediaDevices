@@ -1,57 +1,60 @@
 // Pure contracts; no device enumeration, capture, system permissions or native calls.
-pub struct DeviceIdentity {
-    Provider: string;
-    Identifier: string;
-    Generation: int64;
+pub class DeviceIdentity {
+    readonly Provider: string;
+    readonly Identifier: string;
+    readonly Generation: int64;
 }
 
-pub struct DevicePermissionLease {
-    Owner: int64;
-    Device: DeviceIdentity;
-    Serial: int64;
+pub class DevicePermissionLease {
+    readonly Owner: int64;
+    readonly Device: DeviceIdentity;
+    readonly Serial: int64;
 }
 
-pub struct DeviceSession {
-    Owner: int64;
-    Device: DeviceIdentity;
-    Serial: int64;
-    State: int32;
+pub class DeviceSession {
+    readonly Owner: int64;
+    readonly Device: DeviceIdentity;
+    readonly Serial: int64;
+    readonly State: int32;
 }
 
-pub struct VideoFormat {
-    Width: int32;
-    Height: int32;
-    PixelFormat: int32;
-    Stride: int64;
-    ByteCount: int64;
+pub class VideoFormat {
+    readonly Width: int32;
+    readonly Height: int32;
+    readonly PixelFormat: int32;
+    readonly Stride: int64;
+    readonly ByteCount: int64;
 }
 
-pub struct VideoFrame {
-    Format: VideoFormat;
-    TimestampNanoseconds: int64;
-    Sequence: int64;
-    Bytes: bytes;
+pub class VideoFrame {
+    readonly Format: VideoFormat;
+    readonly TimestampNanoseconds: int64;
+    readonly Sequence: int64;
+    readonly Bytes: bytes;
 }
 
-pub struct AudioFormat {
-    SampleRate: int32;
-    Channels: int32;
-    SampleFormat: int32;
-    FramesPerBlock: int32;
-    ByteCount: int64;
+pub class AudioFormat {
+    readonly SampleRate: int32;
+    readonly Channels: int32;
+    readonly SampleFormat: int32;
+    readonly FramesPerBlock: int32;
+    readonly ByteCount: int64;
 }
 
-pub struct AudioBlock {
-    Format: AudioFormat;
-    TimestampNanoseconds: int64;
-    Sequence: int64;
-    Bytes: bytes;
+pub class AudioBlock {
+    readonly Format: AudioFormat;
+    readonly TimestampNanoseconds: int64;
+    readonly Sequence: int64;
+    readonly Bytes: bytes;
+}
+
+fn IsValidDeviceParts(provider: string, identifier: string, generation: int64) -> bool {
+    return provider.Len() > 0 && provider.Len() <= 128 &&
+        identifier.Len() > 0 && identifier.Len() <= 256 && generation > 0;
 }
 
 pub fn IsValidDevice(device: DeviceIdentity) -> bool {
-    return device.Provider.Len() > 0 && device.Provider.Len() <= 128 &&
-        device.Identifier.Len() > 0 && device.Identifier.Len() <= 256 &&
-        device.Generation > 0;
+    return IsValidDeviceParts(device.Provider, device.Identifier, device.Generation);
 }
 
 pub fn SameDevice(left: DeviceIdentity, right: DeviceIdentity) -> bool {
@@ -135,7 +138,15 @@ pub class MockDeviceRegistry {
 
     fn IsReady() -> bool {
         return self.Owner > 0 && self.Kind >= 1 && self.Kind <= 3 &&
-            IsValidDevice(self.Identity());
+            IsValidDeviceParts(self.Provider, self.Identifier, self.CurrentGeneration);
+    }
+
+    fn MatchesIdentity(device: DeviceIdentity) -> bool {
+        // The owner has already been validated. Compare its scalar parts
+        // directly; accept/poll paths must not construct descriptor objects.
+        return device.Provider == self.Provider &&
+            device.Identifier == self.Identifier &&
+            device.Generation == self.CurrentGeneration;
     }
 
     pub fn RegistryOwner() -> int64 { return self.Owner; }
@@ -167,7 +178,7 @@ pub class MockDeviceRegistry {
 
     pub fn IsPermissionValid(lease: DevicePermissionLease) -> bool {
         return self.IsReady() && lease.Owner == self.Owner && lease.Serial > 0 &&
-            lease.Serial == self.PermissionSerial && SameDevice(lease.Device, self.Identity());
+            lease.Serial == self.PermissionSerial && self.MatchesIdentity(lease.Device);
     }
 
     pub fn PermissionKind(lease: DevicePermissionLease) -> int32 {
@@ -177,7 +188,7 @@ pub class MockDeviceRegistry {
 
     pub fn SessionState(session: DeviceSession) -> int32 {
         if (!self.IsReady() || session.Owner != self.Owner || session.Serial <= 0 ||
-            session.Serial != self.ActiveSerial || !SameDevice(session.Device, self.Identity())) {
+            session.Serial != self.ActiveSerial || !self.MatchesIdentity(session.Device)) {
             return 0;
         }
         return self.ActiveState;

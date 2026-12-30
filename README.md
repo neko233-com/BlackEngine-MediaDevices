@@ -6,6 +6,8 @@ A small pure Wang contract shared by independently upgradable camera, audio inpu
 
 ## Contract
 
+All seven exported descriptors and receipts are ordinary top-level classes with readonly fields, not wide value structs. A readonly field does not freeze the contents of a mutable bytes buffer; copy or retain explicit ownership before asynchronous or buffered use. Owner validation directly compares scalar fields without constructing descriptor objects; immutable identity snapshots are created only at grant/open.
+
 - `DeviceIdentity`: provider-scoped opaque identifier, monotonically changing generation.
 - `DevicePermissionLease` / `DeviceSession`: deterministic mock owner + generation + serial. State on the receipt is a snapshot, not authority.
 - `MockDeviceRegistry`: one explicitly named mock device, one live session, kind 1 Camera / 2 AudioInput / 3 AudioOutput. `Grant` is simulation only, never OS permission. An invalid result has Serial=0. `SessionState` is 0 invalid, 1 Open, 2 Started, 3 Paused, 4 Closed, 5 Revoked. Close/revoke/hotplug retire old authority, no fallback.
@@ -13,6 +15,10 @@ A small pure Wang contract shared by independently upgradable camera, audio inpu
 - `AudioFormat` / `AudioBlock`: interleaved PCM16LE(1), Float32LE(2), 8–192 kHz, channels 1–8, 1–8192 frames and exact bytes. 48k PCM16 is the baseline, not an implicit conversion.
 - Frames have a provider-owned monotone nanosecond clock within the session/generation; nondecreasing timestamps and strictly increasing positive sequence. No cross-device clock equivalence is implied; calibration is a consumer responsibility.
 - Validation never retains payload or opens hardware. `CopyMediaBytes` is explicit bounded copy. Consumers own buffers and separately bounded rings; frame/data fields are not immutable or transferable native handles. Mock owner IDs are deterministic unique names chosen by the test application, not cryptographic capabilities.
+
+## Compatibility evidence
+
+The [single official Wang 1.0.10 ARM64 compatibility run](https://github.com/neko233-com/BlackEngine-MediaDevices/actions/runs/52724754553) acquired and verified the compiler, then failed ownership checking on the new private-field syntax and two wide exported records. It executed zero tests and proves no private-access refusal. The current 1.0.11 source also restricts value structs to POD and wide local export, so this checkpoint uses readonly-field classes without weakening that rule. The official 1.0.10 test CLI has no WBC test lane. Actual qualification on a released 1.0.11 remains pending; no rerun of this old compatibility job.
 
 ## Scope
 

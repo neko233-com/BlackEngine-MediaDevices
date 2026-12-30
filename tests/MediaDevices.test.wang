@@ -108,6 +108,9 @@ fn HotplugInvalidatesGeneration() {
     const oldLease = registry.Grant();
     const oldSession = registry.Open(oldLease);
     Assert(registry.AdvanceGeneration());
+    // Immutable receipt snapshots preserve the old generation across hotplug.
+    AssertEq(oldLease.Device.Generation, 1);
+    AssertEq(oldSession.Device.Generation, 1);
     AssertEq(registry.SessionState(oldSession), 0);
     Assert(!registry.IsPermissionValid(oldLease));
     const lease = registry.Grant();

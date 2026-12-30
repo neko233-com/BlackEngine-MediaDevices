@@ -1,0 +1,8 @@
+// Positive control for the independent visibility/readonly refusal fixtures.
+import "./MediaDevices.wang" as MediaDevices;
+fn main() {
+    const device = new MediaDevices.DeviceIdentity { Provider: "Mock", Identifier: "Device", Generation: 1 };
+    const registry = MediaDevices.CreateMockDeviceRegistry(1, device, 1);
+    AssertEq(device.Generation, 1);
+    AssertEq(registry.RegistryOwner(), 1);
+}

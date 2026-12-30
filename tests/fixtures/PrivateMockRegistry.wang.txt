@@ -1,0 +1,7 @@
+// Negative-only fixture. Copy next to MediaDevices.wang in an owned test directory.
+import "./MediaDevices.wang" as MediaDevices;
+fn main() {
+    const device = new MediaDevices.DeviceIdentity { Provider: "Mock", Identifier: "Device", Generation: 1 };
+    const registry = MediaDevices.CreateMockDeviceRegistry(1, device, 1);
+    registry.ActiveSerial = 42;
+}
