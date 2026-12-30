@@ -198,3 +198,21 @@ fn MaximumGenerationDoesNotWrap() {
     Assert(!registry.AdvanceGeneration());
     Assert(registry.IsPermissionValid(lease));
 }
+
+@Test
+fn StableOwnerDeviceIdentityIsNotAuthority() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(3, CameraIdentity(1), 1);
+    const invalid = MediaDevices.CreateMockDeviceRegistry(0, CameraIdentity(1), 1);
+    Assert(registry.MatchesOwnerDevice(3, "MockCamera", "CameraA"));
+    Assert(!registry.MatchesOwnerDevice(4, "MockCamera", "CameraA"));
+    Assert(!registry.MatchesOwnerDevice(3, "Foreign", "CameraA"));
+    Assert(!registry.MatchesOwnerDevice(3, "MockCamera", "CameraB"));
+    Assert(!invalid.MatchesOwnerDevice(0, "MockCamera", "CameraA"));
+    const lease = registry.Grant();
+    Assert(registry.Revoke(lease));
+    Assert(registry.MatchesOwnerDevice(3, "MockCamera", "CameraA"));
+    Assert(!registry.IsPermissionValid(lease));
+    Assert(registry.AdvanceGeneration());
+    Assert(registry.MatchesOwnerDevice(3, "MockCamera", "CameraA"));
+    AssertEq(registry.Open(lease).Serial, 0);
+}

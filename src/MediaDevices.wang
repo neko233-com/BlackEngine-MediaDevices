@@ -151,6 +151,12 @@ pub class MockDeviceRegistry {
 
     pub fn RegistryOwner() -> int64 { return self.Owner; }
 
+    // Stable mock identity only; neither a permission grant nor a live session.
+    pub fn MatchesOwnerDevice(owner: int64, provider: string, identifier: string) -> bool {
+        return self.IsReady() && owner == self.Owner &&
+            provider == self.Provider && identifier == self.Identifier;
+    }
+
     fn NextIdentity() -> int64 {
         // Explicit exhaustion; never recycle a live or retired serial.
         if (self.NextSerial >= 9223372036854775807) { return 0; }
