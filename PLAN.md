@@ -3,6 +3,8 @@
 - [x] Draft twelve deterministic boundary tests and bilingual API/Agent guidance.
 - [x] Single official Wang 1.0.10 ARM64 compatibility check: exact run 52724754553 failed private-field syntax and two wide exported value structs; zero tests run, WBC test CLI unavailable. No rerun/backport.
 - [x] Correct non-POD and wide type representation to ordinary readonly-field classes, owner lookup without identity allocation; current compiler source rules reviewed statically.
+- [x] Explicit required Wang1.0.11 toolchain sidecar for this package; external gate verifies exact stable version/tag, no fake release hashes or ignored manifest keys.
+- [ ] Actual compiler-native package version constraint enforcement is a future Wang1.0.12 language contract; current gate enforces sidecar independently.
 - [ ] Verify language syntax/API with exact qualified latest official Wang release; source/WBC/native strict CWANG=0 and independent consumer import; verify external access to private mock owner/counters and assignment to readonly descriptor fields are rejected, with independent positive controls.
 - [x] Prepare Public MIT development checkpoint only; no official tag or release.
 - [ ] Freeze package identity and version/commit lock after qualified Wang release; peer ownership/ABI and publish the package release only after actual evidence.

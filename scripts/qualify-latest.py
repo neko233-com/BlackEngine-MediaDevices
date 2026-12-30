@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Public standard Linux qualification; no device, service, or legacy fallback."""
-import hashlib, json, os, pathlib, re, shutil, signal, struct, subprocess, sys, tarfile, time, tomllib
+import base64, hashlib, json, os, pathlib, re, shutil, signal, struct, subprocess, sys, tarfile, time, tomllib
 
 P = pathlib.Path
 E = os.environ
@@ -175,6 +175,29 @@ def acquire():
     save()
     return wang
 
+def toolchain_metadata(raw):
+    need(0<len(raw)<=4096,"toolchain sidecar extent")
+    document=tomllib.loads(raw.decode("utf-8"))
+    need(document=={"schema":"wang-toolchain/1","wang":{"version":TAG[1:],"tag":TAG}},"toolchain sidecar requires exact latest stable release; absent/unknown fields refused")
+    return hashlib.sha256(raw).hexdigest()
+
+def toolchain_sidecars(root):
+    tracked={p for p in git(root,"ls-files","-z").split("\0") if p}
+    manifests=sorted(p for p in tracked if p=="wang.toml" or p.endswith("/wang.toml"))
+    need(manifests and len(manifests)<=64,"toolchain declaration project scope")
+    expected=set()
+    rows=[]
+    for manifest in manifests:
+        source=root/manifest
+        side=source.parent/"wang-toolchain.toml"
+        rel=side.relative_to(root).as_posix()
+        need(source.is_file() and source.resolve()==source and side.is_file() and side.resolve()==side and rel in tracked,"each tracked manifest requires adjacent ordinary tracked toolchain sidecar")
+        expected.add(rel)
+        need(0<side.stat().st_size<=4096,"toolchain declaration exceeds byte bound")
+        rows.append({"manifest":manifest,"sidecar":rel,"sha256":toolchain_metadata(side.read_bytes())})
+    need(expected=={p for p in tracked if p=="wang-toolchain.toml" or p.endswith("/wang-toolchain.toml")},"orphan or missing toolchain declaration")
+    return rows
+
 def dependency(wang, stock, acquire_env):
     lock = ROOT / "wang.lock"
     manifest = tomllib.loads((ROOT/"wang.toml").read_text())
@@ -191,11 +214,26 @@ def dependency(wang, stock, acquire_env):
     entry=doc["packages"][0]
     need(set(entry)=={"name","git","selector","tag","commit"} and entry["name"]=="MediaDevices" and entry["git"]==DEPENDENCY and entry["selector"]=="branch" and entry["tag"]=="main" and exact(entry["commit"],40), "exact MediaDevices dependency only")
     need(set(deps)=={"MediaDevices"} and deps["MediaDevices"]=={"git":DEPENDENCY,"branch":"main"}, "canonical dependency declaration")
-    capture("exact-install",[wang,"get",".","--install","MediaDevices","--commit",entry["commit"],"--reachable"],env=acquire_env,timeout=120)
+    # Explicit current family graph: verify required language metadata at
+    # the exact locked public commit before the source acquisition.
+    side=api("neko233-com/BlackEngine-MediaDevices/contents/wang-toolchain.toml?ref="+entry["commit"],"locked-toolchain")
+    need(side.get("type")=="file" and side.get("path")=="wang-toolchain.toml" and side.get("encoding")=="base64" and 0<side.get("size",0)<=4096,"locked dependency lacks explicit toolchain declaration")
+    raw=base64.b64decode(side["content"].replace("\n",""),validate=True)
+    need(len(raw)==side["size"],"dependency metadata extent")
+    side_hash=toolchain_metadata(raw)
+    installed=capture("exact-install",[wang,"get",".","--install","MediaDevices","--commit",entry["commit"],"--reachable"],env=acquire_env,timeout=120)
     need(digest(lock)==before, "exact installation changed reviewed lock")
+    # Use Wang's own exact resolution receipt, not a guessed cache slot.
+    lines=installed.splitlines()
+    need(len(lines)==2 and lines[0]=="resolved 1 package(s)" and lines[1].startswith("  "),"unexpected exact installed package receipt")
+    checkout=P(lines[1][2:])
+    namespace=(P(stock["WANG_HOME"])/"pkg"/"installed-v1").resolve(strict=True)
+    need(checkout.is_absolute() and checkout.resolve()==checkout and checkout.is_relative_to(namespace) and checkout.is_dir() and git(checkout,"rev-parse","HEAD")==entry["commit"] and git(checkout,"remote","get-url","origin")==DEPENDENCY and git(checkout,"status","--porcelain")=="","unexpected installed source custody")
+    installed_metadata=toolchain_sidecars(checkout)
+    need(installed_metadata==[{"manifest":"wang.toml","sidecar":"wang-toolchain.toml","sha256":side_hash}],"locked dependency toolchain graph differs")
     capture("ordinary-get",[wang,"get","."],env=stock)
     need(digest(lock)==before, "ordinary get changed reviewed lock")
-    receipt["dependency"]={"alias":"MediaDevices","commit":entry["commit"],"lock_sha256":before}
+    receipt["dependency"]={"alias":"MediaDevices","commit":entry["commit"],"lock_sha256":before,"toolchain_declaration":installed_metadata}
     save()
     return before
 
@@ -222,6 +260,8 @@ def qualify():
     clean_source()
     receipt["gate"]={"commit":E["GITHUB_SHA"],"tree":git(GATE,"rev-parse","HEAD^{tree}"),"run_id":E["GITHUB_RUN_ID"],"run_attempt":E["GITHUB_RUN_ATTEMPT"]}
     receipt["source_tree"]=git(ROOT,"rev-parse","HEAD^{tree}")
+    receipt["toolchain_declarations"]=toolchain_sidecars(ROOT)
+    save()
     receipt["host"]={"os":os.uname().sysname,"architecture":os.uname().machine,"kernel":os.uname().release,"runner_arch":E["RUNNER_ARCH"],"cwang":"0"}
     test_root=ROOT/"tests"
     need(test_root.is_dir() and not test_root.is_symlink(),"invalid test root")
@@ -309,6 +349,7 @@ def qualify():
     else:
         need(digest(ROOT/"wang.lock")==lock_hash,"checked lock changed")
     clean_source()
+    need(toolchain_sidecars(ROOT)==receipt["toolchain_declarations"],"source toolchain declaration changed during gate")
     need(digest(wang)==receipt["compiler"]["sha256"],"compiler changed during gate")
     # Verify latest still exact after tests, no stale successful certification.
     latest=api(REPO+"/releases/latest","latest-after")
