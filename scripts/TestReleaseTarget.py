@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Synthetic receipt/API metadata controls only. Never call GitHub or Wang.
-import copy, gzip, hashlib, io, json, pathlib, runpy, tarfile, tempfile, unittest
+import ast, copy, gzip, hashlib, io, json, pathlib, runpy, tarfile, tempfile, unittest
 rt=runpy.run_path(str(pathlib.Path(__file__).with_name("ReleaseTarget.py")))
 REPO="neko233-com/wang-mig"; TAG="v1.0.11"; COMMIT="a"*40; TREE="b"*40
 MAC="aarch64-apple-darwin"; LINUX="x86_64-unknown-linux-musl"
@@ -85,6 +85,43 @@ class Tests(unittest.TestCase):
         f=rt["source_test_declarations"]
         self.assertEqual(f("@Test fn SameLine(){}\n@Test\nfn NextLine(){}\n  @Test\tfn Tabs(){}\n@Test\r\n  fn CRLF(){}"),["SameLine","NextLine","Tabs","CRLF"])
         self.assertEqual(f("@test fn Legacy(){}\n@TestAlias fn Alias(){}\n@Test() fn Malformed(){}\n// @Test fn Comment(){}\n@Testfn Fused(){}"),[])
+    def test_metadata_token_only_stdin_no_redirect(self):
+        # Pure capture of the actual driver fetch function; no network, token
+        # is synthetic and never enters command argv or public CDN request.
+        driver=pathlib.Path(__file__).with_name("qualify-scoped.py")
+        if not driver.exists():driver=pathlib.Path(__file__).with_name("qualify-latest.py")
+        node=next(x for x in ast.parse(driver.read_text()).body if isinstance(x,ast.FunctionDef) and x.name=="fetch")
+        calls=[]
+        class Result:
+            def run(self,argv,**kwargs):
+                calls.append((argv,kwargs));pathlib.Path(argv[argv.index("-o")+1]).write_bytes(b"x")
+        scope={"need":rt["require"],"subprocess":Result(),"API_TOKEN":"synthetic-read-token"}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),str(driver),"exec"),scope)
+        with tempfile.TemporaryDirectory(prefix="scoped-api-synth-") as root:
+            path=pathlib.Path(root)/"r"
+            scope["fetch"]("https://api.github.com/repos/neko233-com/wang-mig/releases/latest",path,1024)
+            argv,kw=calls[-1];self.assertIn("@-",argv);self.assertIn("--max-redirs",argv);self.assertNotIn("--location",argv);self.assertNotIn("synthetic-read-token"," ".join(argv));self.assertEqual(kw["input"],b"Authorization: Bearer synthetic-read-token\n")
+            scope["fetch"]("https://github.com/neko233-com/wang-mig/releases/download/v1.0.11/target",path,1024)
+            argv,kw=calls[-1];self.assertIn("--location",argv);self.assertNotIn("--header",argv);self.assertIsNone(kw["input"])
+            scope["API_TOKEN"]=""
+            with self.assertRaises(ValueError):scope["fetch"]("https://api.github.com/repos/neko233-com/wang-mig/releases/latest",path,1024)
+    def test_linux_host_null_scope_and_archive(self):
+        r=fixture(LINUX,True);r["host_sha256"]=None;self.assertIsNone(verify(r)[0]["host_sha256"])
+        mac=fixture();mac["host_sha256"]=None;self.rejects(mac)
+        with tempfile.TemporaryDirectory(prefix="scoped-static-linux-synth-") as root:
+            root=pathlib.Path(root).resolve();arc=root/"static.tar.gz";payload=b"synthetic-static-wang"
+            def build(with_host):
+                with tarfile.open(arc,"w:gz",format=tarfile.USTAR_FORMAT) as t:
+                    m=tarfile.TarInfo("wang");m.mode=0o755;m.size=len(payload);t.addfile(m,io.BytesIO(payload))
+                    if with_host:
+                        m=tarfile.TarInfo("libwang_host.so");m.size=1;t.addfile(m,io.BytesIO(b"x"))
+                r["compiler_sha256"]=hashlib.sha256(payload).hexdigest()
+                r["package"]["bytes"]=arc.stat().st_size;r["package"]["sha256"]=hashlib.sha256(arc.read_bytes()).hexdigest()
+            build(False);got=rt["unpack_verified_unix"](arc,r,root/"good")
+            self.assertEqual(got["compiler"].read_bytes(),payload);self.assertIsNone(got["host"])
+            build(True)
+            with self.assertRaises(ValueError):rt["unpack_verified_unix"](arc,r,root/"extra")
+            self.assertFalse((root/"extra").exists())
     def test_unix_payload_controls(self):
         with tempfile.TemporaryDirectory(prefix="scoped-payload-synth-") as root:
             root=pathlib.Path(root).resolve()

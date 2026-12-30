@@ -43,7 +43,8 @@ def receipt_metadata(data:bytes, filename:str, approved_sha:str, tag:str, target
     exact(r,"format tag source_commit source_tree target global_complete compiler_sha256 host_sha256 package checksums wasm qualification","receipt")
     require(r["format"]=="wang.release-target/1" and r["tag"]==tag and r["global_complete"] is False and r["target"] in TARGETS,"receipt scope/version")
     for k in ("source_commit","source_tree"):require(plain(r[k],HEX40),k)
-    for k in ("compiler_sha256","host_sha256"):require(plain(r[k],HEX64),k)
+    require(plain(r["compiler_sha256"],HEX64),"compiler_sha256")
+    require(plain(r["host_sha256"],HEX64) or (r["host_sha256"] is None and r["target"] in ("x86_64-unknown-linux-musl","aarch64-unknown-linux-musl")),"host_sha256")
     require(r["source_commit"]==commit and r["source_tree"]==tree and r["target"]==target_expected,"receipt requested source/tree/target mismatch")
     target=r["target"]; ext,scope,host_os,host_arch,provider=TARGETS[target]
     asset=f"wang-{tag[1:]}-{target}.{ext}"; sums=f"SHA256SUMS-{target}"; evidence=f"wang-release-evidence-{target}.tar.gz"; receipt=f"wang-release-target-{target}.json"
@@ -130,7 +131,9 @@ def unpack_verified_unix(archive,receipt,output):
     require(archive.is_file() and not archive.is_symlink() and archive.stat().st_size==package["bytes"] and digest_file(archive)==package["sha256"],"archive exact approved bytes")
     require(not output.exists() and not output.is_symlink() and output.parent.is_dir() and not output.parent.is_symlink() and output.parent.resolve()==output.parent.absolute(),"fresh owned output directory required")
     host="libwang_host.dylib" if receipt["target"]=="aarch64-apple-darwin" else "libwang_host.so"
-    expected={"wang":receipt["compiler_sha256"],host:receipt["host_sha256"]}
+    expected={"wang":receipt["compiler_sha256"]}
+    if receipt["host_sha256"] is not None:expected[host]=receipt["host_sha256"]
+    else:require(receipt["target"] in ("x86_64-unknown-linux-musl","aarch64-unknown-linux-musl"),"host may be absent only for Linux static package")
     got={}
     def octal(raw):
         q=raw.rstrip(b"\0 ").lstrip(b" ")
@@ -167,7 +170,7 @@ def unpack_verified_unix(archive,receipt,output):
         require(got==expected,"missing exact compiler/host members")
         require(not output.exists() and not output.is_symlink(),"output appeared")
         staging.rename(output)
-        return {"compiler":output/"wang","host":output/host}
+        return {"compiler":output/"wang","host":output/host if host in expected else None}
     finally:
         if staging.is_dir() and not staging.is_symlink():shutil.rmtree(staging)
 

@@ -92,6 +92,8 @@ jobs:
           path: module
       - name: Exact latest release, locked module, native target and actual strict tests
         shell: bash
+        env:
+          WANG_PUBLIC_API_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -I -B gate/scripts/TestReleaseTarget.py

@@ -6,7 +6,7 @@
 - [x] Explicit required Wang1.0.11 toolchain sidecar for this package; external gate verifies exact stable version/tag, no fake release hashes or ignored manifest keys.
 - [ ] Actual compiler-native package version constraint enforcement is a future Wang1.0.12 language contract; current gate enforces sidecar independently.
 - [ ] Verify language syntax/API with exact qualified latest official Wang release; source/WBC/native strict CWANG=0 and independent consumer import; verify external access to private mock owner/counters and assignment to readonly descriptor fields are rejected, with independent positive controls.
-- [x] Manual scoped-target verifier and exact archive custody; 24 synthetic Python test methods including payload controls passed. This is not Wang execution.
+- [x] Manual scoped-target verifier and exact archive custody; 26 synthetic Python test methods including payload controls passed. This is not Wang execution.
 - [x] Prepare Public MIT development checkpoint only; no official tag or release.
 - [ ] Freeze package identity and version/commit lock after qualified Wang release; peer ownership/ABI and publish the package release only after actual evidence.
 - [ ] Platform provider packages independently qualify permission, opening, hotplug, bounded buffers, and native cleanup. No physical device access in current suite.

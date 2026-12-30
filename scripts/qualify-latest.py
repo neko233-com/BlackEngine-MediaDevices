@@ -4,6 +4,7 @@ import base64, hashlib, json, os, pathlib, re, runpy, shutil, signal, struct, su
 
 P = pathlib.Path
 E = os.environ
+API_TOKEN = E.pop("WANG_PUBLIC_API_TOKEN","")  # do not inherit in compiler/Git/CDN subprocesses
 MODULES = {
     "BlackEngine-MediaDevices": "MediaDevices",
     "BlackEngine-CameraCapture": "CameraCapture",
@@ -101,9 +102,17 @@ def clean_source():
 
 def fetch(url, path, limit, seconds=40):
     need(url.startswith("https://api.github.com/") or url.startswith("https://github.com/"), "unexpected download root")
-    subprocess.run(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location",
+    # Only exact public repository API metadata uses the runner's read-only
+    # token. Supply Authorization on stdin (never command args/logs), do
+    # not redirect it; public release CDN downloads remain unauthenticated.
+    api_call=url.startswith("https://api.github.com/repos/neko233-com/")
+    token=API_TOKEN if api_call else ""
+    need(not api_call or (0<len(token)<=512 and "\n" not in token and "\r" not in token),"required scoped public API read token")
+    auth=["--header","@-","--max-redirs","0"] if api_call else ["--location"]
+    header=("Authorization: Bearer "+token+"\n").encode() if api_call else None
+    subprocess.run(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", *auth,
                     "--proto", "=https", "--proto-redir", "=https", "--max-time", str(seconds),
-                    "--max-filesize", str(limit), "-o", str(path), url], check=True, timeout=seconds + 5)
+                    "--max-filesize", str(limit), "-o", str(path), url], input=header,check=True, timeout=seconds + 5)
     need(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= limit, "download extent")
 
 def api(path, label):
@@ -199,7 +208,7 @@ def acquire():
     need((WORK/sum_name).read_bytes()==f'{scoped["package"]["sha256"]}  {name}\n'.encode(),"exact target one-row SHA256SUMS mismatch")
     payload=rt["unpack_verified_unix"](WORK/name,scoped,WORK/"verified-payload")
     wang=payload["compiler"]
-    receipt["host_payload_sha256"]=digest(payload["host"])
+    receipt["host_payload_sha256"]=digest(payload["host"]) if payload["host"] is not None else None
     receipt["release"]={"repo":REPO,"tag":TAG,"commit":RELEASE_COMMIT,"tree":RELEASE_TREE,"release_id":release["id"],"ref_object":ref_object,"global_latest_at_acquisition":latest["tag_name"],"target_receipt_sha256":RELEASE_RECEIPT_SHA,"target_sums_sha256":SUMS_SHA,"archive_sha256":digest(WORK/name),"archive_bytes":(WORK/name).stat().st_size,"asset_identities":identities,"scope":scoped["qualification"]["scope"],"qualification_kind":scoped["qualification"]["kind"],"provider":scoped["qualification"]["provider"],"raw_evidence_sha256":scoped["qualification"]["raw_evidence_sha256"],"public_evidence_downloaded":False}
 
     receipt["compiler"]=native_image(wang)
@@ -397,7 +406,10 @@ def qualify():
     need(current_main["object"]["sha"]==SOURCE_COMMIT,"module main changed during gate; exact historical logs only")
     receipt["qualification"]="pure module exact source/WBC/native strict; no physical device or performance qualification"
     host_path=wang.parent/HOST_LEAF
-    need(host_path.is_file() and not host_path.is_symlink() and digest(host_path)==receipt["host_payload_sha256"],"host payload changed")
+    if receipt["host_payload_sha256"] is None:
+        need(not MAC and not host_path.exists() and not host_path.is_symlink(),"unexpected Linux static host sidecar")
+    else:
+        need(host_path.is_file() and not host_path.is_symlink() and digest(host_path)==receipt["host_payload_sha256"],"host payload changed")
     receipt["passed"]=True;save()
 
 need(TARGET_HELPER.is_file() and not TARGET_HELPER.is_symlink(),"missing owned scoped target verifier")
