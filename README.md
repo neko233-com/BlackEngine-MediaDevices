@@ -18,7 +18,7 @@ All seven exported descriptors and receipts are ordinary top-level classes with 
 
 ## Compatibility evidence
 
-The [single official Wang 1.0.10 ARM64 compatibility run](https://github.com/neko233-com/BlackEngine-MediaDevices/actions/runs/52724754553) acquired and verified the compiler, then failed ownership checking on the new private-field syntax and two wide exported records. It executed zero tests and proves no private-access refusal. The current 1.0.11 source also restricts value structs to POD and wide local export, so this checkpoint uses readonly-field classes without weakening that rule. The official 1.0.10 test CLI has no WBC test lane. Actual qualification on a released 1.0.11 remains pending; no rerun of this old compatibility job.
+The [single official Wang 1.0.10 ARM64 compatibility run](https://github.com/neko233-com/BlackEngine-MediaDevices/actions/runs/52724754553) acquired and verified the compiler, then failed ownership checking on the new private-field syntax and two wide exported records. It executed zero tests and proves no private-access refusal. The current 1.0.11 source also restricts value structs to POD and wide local export, so this checkpoint uses readonly-field classes without weakening that rule. The official 1.0.10 test CLI has no WBC test lane. Actual qualification on a released 1.0.11 remains pending; no rerun of this old compatibility job. The [manual scoped target gate](docs/Qualification.md) can use the independently verified official v1.0.11 Mac ARM64 target before global Latest moves, with strict receipt/target/SUMS/compiler/host custody and actual source/WBC/native counts. No device or performance qualification is implied.
 
 ## Scope
 

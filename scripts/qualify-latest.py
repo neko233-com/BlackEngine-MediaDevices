@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Public standard Linux qualification; no device, service, or legacy fallback."""
-import base64, hashlib, json, os, pathlib, re, shutil, signal, struct, subprocess, sys, tarfile, time, tomllib
+"""Public standard Linux/macOS ARM64 qualification; no device, service, or legacy fallback."""
+import base64, hashlib, json, os, pathlib, re, runpy, shutil, signal, struct, subprocess, sys, tarfile, time, tomllib
 
 P = pathlib.Path
 E = os.environ
@@ -18,16 +18,22 @@ SHORT = MODULES[MODULE]
 SOURCE_COMMIT = E["SOURCE_COMMIT"]
 TAG = E["RELEASE_TAG"]
 RELEASE_COMMIT = E["RELEASE_COMMIT"]
+RELEASE_TREE = E["RELEASE_TREE"]
+RELEASE_RECEIPT_SHA = E["RELEASE_RECEIPT_SHA256"]
 SUMS_SHA = E["SUMS_SHA256"]
 EXPECTED = int(E["EXPECTED_TESTS"])
-ARCH = {"arm64": "aarch64", "x64": "x86_64"}[E["QUAL_ARCH"]]
-TARGET = ARCH + "-unknown-linux-musl"
+MAC = E["QUAL_ARCH"] == "macos-arm64"
+ARCH = {"arm64": "aarch64", "x64": "x86_64", "macos-arm64": "aarch64"}[E["QUAL_ARCH"]]
+TARGET = "aarch64-apple-darwin" if MAC else ARCH + "-unknown-linux-musl"
 MACHINE = {"aarch64": 183, "x86_64": 62}[ARCH]
-NATIVE = {"aarch64": "linux-arm64", "x86_64": "linux"}[ARCH]
+NATIVE = "macos" if MAC else {"aarch64": "linux-arm64", "x86_64": "linux"}[ARCH]
+HOST_OS = "macos" if MAC else "linux"
+HOST_LEAF = "libwang_host.dylib" if MAC else "libwang_host.so"
 TEMP = P(E["RUNNER_TEMP"]).resolve(strict=True)
 WORK, RECEIPTS = TEMP / "media-qualification-work", TEMP / "media-qualification-receipts"
 ROOT = P(sys.argv[1]).resolve(strict=True)
 GATE = P(__file__).resolve().parent.parent
+TARGET_HELPER = P(__file__).resolve().with_name("ReleaseTarget.py")
 MAX_LOG = 1024 * 1024
 MAX_RECEIPTS = 8 * 1024 * 1024
 
@@ -130,11 +136,32 @@ def elf(path, stock=False):
             raise RuntimeError("missing dynamic terminator")
     return {"machine": machine, "type": kind, "sha256": digest(path), "bytes": len(data)}
 
+def native_image(path, stock=False):
+    if not MAC:
+        return elf(path, stock=stock)
+    need(path.is_file() and not path.is_symlink() and 32 <= path.stat().st_size <= 128*1024**2, "Mach-O extent")
+    with path.open("rb") as stream:
+        header=stream.read(32)
+    magic,cpu,subtype,kind=struct.unpack_from("<IIII",header)
+    need(magic==0xfeedfacf and cpu==0x0100000c and kind==2, "thin Mach-O ARM64 executable")
+    if stock:
+        capture("native-image-signature", ["/usr/bin/codesign","--verify","--strict",path],cwd=WORK)
+    return {"format":"mach-o64","machine":cpu,"type":kind,"sha256":digest(path),"bytes":path.stat().st_size}
+
+def release_assets(label):
+    explicit=api(REPO + "/releases/tags/" + TAG,label+"-tag")
+    latest=api(REPO + "/releases/latest",label+"-global-latest")
+    # Read complete bounded release inventory; newer scoped stable tags may
+    # not be designated global Latest or ordered by semver/creation date.
+    recent=rt["bounded_release_inventory"](lambda page:api(REPO+f"/releases?per_page=30&page={page}",label+f"-recent-{page:02}"))
+    assets=rt["release_scope"](explicit,latest,recent,TAG,REPO)
+    return explicit,latest,assets
+
 def acquire():
-    release = api(REPO + "/releases/latest", "latest-release")
-    need(release.get("tag_name") == TAG and release.get("draft") is False and release.get("prerelease") is False and bool(release.get("published_at")), "not latest published stable release")
-    version = tuple(map(int, TAG[1:].split(".")))
-    need(version >= (1, 0, 11), "legacy Wang unsupported")
+    release,latest,assets=release_assets("release")
+    version=rt["stable_version"](TAG)
+    need(version>=(1,0,11),"legacy Wang unsupported")
+
     ref = api(REPO + "/git/ref/tags/" + TAG, "release-ref")
     need(ref.get("ref") == "refs/tags/" + TAG, "exact release ref")
     ref_object = ref["object"].copy()
@@ -146,31 +173,36 @@ def acquire():
         tag = api(REPO + "/git/tags/" + obj["sha"], "release-tag-" + str(i))
         obj = tag["object"]
     need(obj["type"] == "commit" and obj["sha"] == RELEASE_COMMIT, "release commit pin mismatch")
-    name = "wang-" + TAG[1:] + "-" + TARGET + ".tar.gz"
-    asset_names = [a["name"] for a in release["assets"]]
-    need(len(set(asset_names)) == len(asset_names), "duplicate release asset names")
-    assets = {a["name"]: a for a in release["assets"]}
-    base = "https://github.com/" + REPO + "/releases/download/" + TAG + "/"
-    for leaf, limit in (("SHA256SUMS", 1024*1024), (name, 64*1024**2)):
-        a = assets[leaf]
-        need(a["state"] == "uploaded" and a["browser_download_url"] == base+leaf and 0 < a["size"] <= limit and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest","")), "release asset custody")
-        target = WORK / leaf
-        fetch(base + leaf, target, limit, 120)
-        need(target.stat().st_size == a["size"] and "sha256:"+digest(target) == a["digest"], "release asset digest mismatch")
-    sums = WORK / "SHA256SUMS"
-    need(digest(sums) == SUMS_SHA, "reviewed SHA256SUMS pin mismatch")
-    rows = [line.split() for line in sums.read_text().splitlines()]
-    need(all(len(r)==2 and exact(r[0],64) for r in rows) and len({r[1] for r in rows})==len(rows), "malformed/duplicate sums")
-    need([r for r in rows if r[1]==name] == [[digest(WORK/name),name]], "official exact tar manifest")
-    with tarfile.open(WORK/name,"r:gz") as archive:
-        members = archive.getmembers()
-        need(len(members) in (1,2) and len({m.name for m in members})==len(members) and set(m.name for m in members)<={"wang","libwang_host.so"} and all(m.isfile() and 0<m.size<=128*1024**2 for m in members), "unexpected compiler tar members")
-        member=archive.getmember("wang")
-        data=archive.extractfile(member).read()
-        need(len(data)==member.size, "compiler member extent")
-        wang=WORK/"wang"; wang.write_bytes(data);wang.chmod(0o755)
-    receipt["release"]={"repo":REPO,"tag":TAG,"commit":RELEASE_COMMIT,"release_id":release["id"],"ref_object":ref_object,"sums_sha256":SUMS_SHA,"archive_sha256":digest(WORK/name),"archive_bytes":(WORK/name).stat().st_size}
-    receipt["compiler"]=elf(wang)
+    commit=api(REPO+"/commits/"+RELEASE_COMMIT,"release-source")
+    need(commit["sha"]==RELEASE_COMMIT and commit["commit"]["tree"]["sha"]==RELEASE_TREE,"official release source tree pin")
+    proof_name="wang-release-target-"+TARGET+".json"
+    proof=assets[proof_name]
+    need(proof.get("digest")=="sha256:"+RELEASE_RECEIPT_SHA and type(proof.get("size")) is int and 0<proof["size"]<=65536,"approved target receipt unavailable or digest mismatch")
+    proof_row={"name":proof_name,"bytes":proof["size"],"sha256":RELEASE_RECEIPT_SHA}
+    rt["asset_identity"](assets,proof_row,REPO,TAG)
+    base="https://github.com/"+REPO+"/releases/download/"+TAG+"/"
+    proof_path=WORK/proof_name
+    fetch(base+proof_name,proof_path,65536)
+    need(proof_path.stat().st_size==proof_row["bytes"],"target receipt byte extent")
+    scoped,rows=rt["receipt_metadata"](proof_path.read_bytes(),proof_name,RELEASE_RECEIPT_SHA,TAG,TARGET,RELEASE_COMMIT,RELEASE_TREE)
+    identities=rt["verify_asset_rows"](assets,rows,REPO,TAG)
+    need(scoped["checksums"]["sha256"]==SUMS_SHA,"reviewed target SHA256SUMS pin mismatch")
+    # Exact evidence is bound through independently reviewed receipt SHA
+    # and official asset identity. Do not replay/download the large raw
+    # qualification evidence for each tiny downstream package.
+    shutil.copyfile(proof_path,RECEIPTS/"release-target.json")
+    name=scoped["package"]["name"];sum_name=scoped["checksums"]["name"]
+    for leaf,limit in ((sum_name,1024*1024),(name,64*1024**2)):
+        expected=identities[leaf];target=WORK/leaf
+        fetch(base+leaf,target,limit,120)
+        need(target.stat().st_size==expected["bytes"] and digest(target)==expected["sha256"],"exact target package/checksum bytes")
+    need((WORK/sum_name).read_bytes()==f'{scoped["package"]["sha256"]}  {name}\n'.encode(),"exact target one-row SHA256SUMS mismatch")
+    payload=rt["unpack_verified_unix"](WORK/name,scoped,WORK/"verified-payload")
+    wang=payload["compiler"]
+    receipt["host_payload_sha256"]=digest(payload["host"])
+    receipt["release"]={"repo":REPO,"tag":TAG,"commit":RELEASE_COMMIT,"tree":RELEASE_TREE,"release_id":release["id"],"ref_object":ref_object,"global_latest_at_acquisition":latest["tag_name"],"target_receipt_sha256":RELEASE_RECEIPT_SHA,"target_sums_sha256":SUMS_SHA,"archive_sha256":digest(WORK/name),"archive_bytes":(WORK/name).stat().st_size,"asset_identities":identities,"scope":scoped["qualification"]["scope"],"qualification_kind":scoped["qualification"]["kind"],"provider":scoped["qualification"]["provider"],"raw_evidence_sha256":scoped["qualification"]["raw_evidence_sha256"],"public_evidence_downloaded":False}
+
+    receipt["compiler"]=native_image(wang)
     (WORK/name).unlink()
     save()
     return wang
@@ -250,8 +282,8 @@ def test_results(text, scope, test, expected_count, names, modules):
 def qualify():
     need(E["GITHUB_ACTIONS"]=="true" and E["GITHUB_REPOSITORY"]=="neko233-com/BlackEngine-MediaDevices" and E["GITHUB_REF"]=="refs/heads/main", "only exact public hosted workflow")
     need(git(GATE,"rev-parse","HEAD")==E["GITHUB_SHA"] and git(GATE,"status","--porcelain")=="", "qualification source changed")
-    need(exact(SOURCE_COMMIT,40) and exact(RELEASE_COMMIT,40) and exact(SUMS_SHA,64) and 1<=EXPECTED<=999 and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",TAG), "invalid qualification pin")
-    need(os.uname().machine==ARCH and E["RUNNER_ARCH"]=={"aarch64":"ARM64","x86_64":"X64"}[ARCH], "runner architecture mismatch")
+    need(exact(SOURCE_COMMIT,40) and exact(RELEASE_COMMIT,40) and exact(RELEASE_TREE,40) and exact(RELEASE_RECEIPT_SHA,64) and exact(SUMS_SHA,64) and 1<=EXPECTED<=999 and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",TAG), "invalid qualification pin")
+    need(os.uname().sysname==("Darwin" if MAC else "Linux") and os.uname().machine==("arm64" if MAC else ARCH) and E["RUNNER_ARCH"]=={"aarch64":"ARM64","x86_64":"X64"}[ARCH], "runner architecture mismatch")
     source_repo="neko233-com/"+MODULE
     meta=api(source_repo,"source-repo")
     need(meta["full_name"]==source_repo and meta["visibility"]=="public" and meta["private"] is False and meta["default_branch"]=="main", "source repository scope")
@@ -302,7 +334,7 @@ def qualify():
     need(capture("version",[wang,"version"],env=stock_base).strip()=="wang "+TAG[1:],"exact latest compiler version")
     target=json.loads(capture("targets",[wang,"targets","--json"],env=stock_base))
     rows=[r for r in target["native"] if r["name"]==NATIVE and r["triple"]==TARGET]
-    need(target["format"]=="wang-targets/1" and target["host"]==ARCH+"-linux" and len(rows)==1 and rows[0]["cwang"]=="0" and rows[0]["toolchain"] in ("in-tree-elf-experimental","in-tree-elf") and rows[0]["compiler_setting"] is None,"stock native target")
+    need(target["format"]=="wang-targets/1" and target["host"]==ARCH+"-"+HOST_OS and len(rows)==1 and rows[0]["cwang"]=="0" and rows[0]["toolchain"] == receipt["release"]["provider"] and rows[0]["compiler_setting"] is None,"stock native target")
     receipt["provider"]=rows[0]["toolchain"];save()
     lock_hash=dependency(wang,stock,acquire_env)
     capture("ownership",[wang,"check",".","--ownership"],env=stock)
@@ -325,12 +357,12 @@ def qualify():
         need(len(got)==expected_count and set(got)==names,"native checked receipt identities")
     need(sum(len(row["cases"]) for row in receipt["inventory"])==EXPECTED,"final exact tested union")
     probe=WORK/"NativeProbe.wang"
-    probe.write_text('fn main(){const p=Runtime.Platform();AssertEq(Json.AsString(Json.Get(p,"os")),"linux");AssertEq(Json.AsString(Json.Get(p,"arch")),"'+ARCH+'");AssertEq(Json.AsString(Json.Get(p,"target")),"'+TARGET+'");AssertEq(Json.AsI64(Json.Get(p,"pointer_bits")),64);Io.Println("native-target-ok");}\n')
+    probe.write_text('fn main(){const p=Runtime.Platform();AssertEq(Json.AsString(Json.Get(p,"os")),"'+HOST_OS+'");AssertEq(Json.AsString(Json.Get(p,"arch")),"'+ARCH+'");AssertEq(Json.AsString(Json.Get(p,"target")),"'+TARGET+'");AssertEq(Json.AsI64(Json.Get(p,"pointer_bits")),64);Io.Println("native-target-ok");}\n')
     dest=WORK/"native-probe"
     capture("native-abi-build",[wang,"build-bin",probe,"--backend","native","--target",NATIVE,"--no-plugins","-o",dest],env=stock_base)
     exe=dest/"NativeProbe"
     need(json.loads((dest/"wang.pack.json").read_text())["target"]=="bin-aot","native pack target")
-    receipt["generated_native"]=elf(exe,stock=True);save()
+    receipt["generated_native"]=native_image(exe,stock=True);save()
     need(capture("native-abi-run",[exe],env=stock_base,timeout=20).splitlines()==["native-target-ok"],"native target runtime")
     if MODULE=="BlackEngine-MediaDevices":
         fixture=WORK/"visibility";fixture.mkdir()
@@ -351,19 +383,25 @@ def qualify():
     clean_source()
     need(toolchain_sidecars(ROOT)==receipt["toolchain_declarations"],"source toolchain declaration changed during gate")
     need(digest(wang)==receipt["compiler"]["sha256"],"compiler changed during gate")
-    # Verify latest still exact after tests, no stale successful certification.
-    latest=api(REPO+"/releases/latest","latest-after")
-    need(latest.get("id")==receipt["release"]["release_id"] and latest.get("tag_name")==TAG and latest.get("draft") is False and latest.get("prerelease") is False,"latest release changed during gate")
+    # The global Latest may intentionally remain previous or become this
+    # same official tag. Recheck all four exact target asset identities and
+    # stable tag/source; other platform append is not a changed target.
+    current,latest,assets=release_assets("after")
+    need(current["id"]==receipt["release"]["release_id"],"official release changed")
     after_ref=api(REPO+"/git/ref/tags/"+TAG,"release-ref-after")
-    need(after_ref.get("ref")=="refs/tags/"+TAG and after_ref.get("object")==receipt["release"]["ref_object"],"release tag changed during gate")
-    after_assets={a["name"]:a for a in latest["assets"]}
-    name="wang-"+TAG[1:]+"-"+TARGET+".tar.gz"
-    need(after_assets["SHA256SUMS"]["digest"]=="sha256:"+SUMS_SHA and after_assets[name]["digest"]=="sha256:"+receipt["release"]["archive_sha256"],"release asset identity changed")
+    need(after_ref["ref"]=="refs/tags/"+TAG and after_ref["object"]==receipt["release"]["ref_object"],"release tag changed")
+    for name,row in receipt["release"]["asset_identities"].items():
+        need(rt["asset_identity"](assets,row,REPO,TAG)==row,"qualified target asset identity changed")
+    receipt["release"]["global_latest_after"]=latest["tag_name"]
     current_main=api(source_repo+"/git/ref/heads/main","source-main-after")
     need(current_main["object"]["sha"]==SOURCE_COMMIT,"module main changed during gate; exact historical logs only")
     receipt["qualification"]="pure module exact source/WBC/native strict; no physical device or performance qualification"
+    host_path=wang.parent/HOST_LEAF
+    need(host_path.is_file() and not host_path.is_symlink() and digest(host_path)==receipt["host_payload_sha256"],"host payload changed")
     receipt["passed"]=True;save()
 
+need(TARGET_HELPER.is_file() and not TARGET_HELPER.is_symlink(),"missing owned scoped target verifier")
+rt=runpy.run_path(str(TARGET_HELPER))
 need(not WORK.exists() and not RECEIPTS.exists(),"qualification temporary paths must be fresh")
 WORK.mkdir();RECEIPTS.mkdir()
 receipt={"format":"blackengine-media-qualification/1","module":MODULE,"source_commit":SOURCE_COMMIT,"architecture":ARCH,"expected_tests":EXPECTED,"passed":False,"steps":{}}

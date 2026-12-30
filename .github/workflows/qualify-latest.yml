@@ -25,18 +25,27 @@ name: Pure MediaDevices family (latest official Wang only)
         options:
           - arm64
           - x64
+          - macos-arm64
       release_tag:
         type: string
         required: true
-        description: Exact latest official stable Wang tag (v1.0.11 or newer)
+        description: Exact audited latest official stable scoped Wang tag v1.0.11
       release_commit:
         type: string
         required: true
         description: Exact official release tag commit
+      release_tree:
+        type: string
+        required: true
+        description: Exact official peeled release source tree SHA
+      release_target_receipt_sha256:
+        type: string
+        required: true
+        description: Independently verified official target qualification receipt SHA256
       sums_sha256:
         type: string
         required: true
-        description: Exact official release SHA256SUMS SHA-256
+        description: Exact official target-specific SHA256SUMS SHA-256
 permissions:
   contents: read
 concurrency:
@@ -45,7 +54,7 @@ concurrency:
 jobs:
   qualification:
     if: ${{ github.repository == 'neko233-com/BlackEngine-MediaDevices' && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/main' }}
-    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.architecture == 'macos-arm64' && 'macos-15' || inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     env:
       CWANG: '0'
@@ -55,6 +64,8 @@ jobs:
       QUAL_ARCH: ${{ inputs.architecture }}
       RELEASE_TAG: ${{ inputs.release_tag }}
       RELEASE_COMMIT: ${{ inputs.release_commit }}
+      RELEASE_TREE: ${{ inputs.release_tree }}
+      RELEASE_RECEIPT_SHA256: ${{ inputs.release_target_receipt_sha256 }}
       SUMS_SHA256: ${{ inputs.sums_sha256 }}
     steps:
       - name: Validate bounded manual selection before checkout
@@ -65,10 +76,10 @@ jobs:
             BlackEngine-MediaDevices|BlackEngine-CameraCapture|BlackEngine-AudioInput|BlackEngine-AudioOutput|BlackEngine-MotionCapture) ;;
             *) exit 1 ;;
           esac
-          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$SUMS_SHA256" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TESTS" =~ ^[1-9][0-9]{0,2}$ ]]
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          case "$QUAL_ARCH" in arm64|x64) ;; *) exit 1 ;; esac
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ && "$RELEASE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SUMS_SHA256" =~ ^[0-9a-f]{64}$ && "$RELEASE_RECEIPT_SHA256" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TESTS" =~ ^[1-9][0-9]{0,2}$ ]]
+          [[ "$RELEASE_TAG" == v1.0.11 ]]
+          case "$QUAL_ARCH" in arm64|x64|macos-arm64) ;; *) exit 1 ;; esac
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -83,6 +94,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 -I -B gate/scripts/TestReleaseTarget.py
           python3 -I -B gate/scripts/qualify-latest.py "$GITHUB_WORKSPACE/module"
       - name: Upload bounded qualification receipts (no compiler, source or payload)
         if: always()
