@@ -1,0 +1,136 @@
+name: MediaDevices v1.0.10 compatibility (manual public ARM64)
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mediadevices-v1010-compatibility
+  cancel-in-progress: false
+jobs:
+  qualification:
+    if: ${{ github.repository == 'neko233-com/BlackEngine-MediaDevices' && github.event.repository.private == false && github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CWANG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Freeze source and acquire exact official ARM64 compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$RUNNER_ARCH" = ARM64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          sha256sum -c SHA256SUMS
+          work="$RUNNER_TEMP/wang-mediadevices-v1010"
+          mkdir "$work"
+          cd "$work"
+          asset=wang-1.0.10-aarch64-unknown-linux-musl.tar.gz
+          url=https://github.com/neko233-com/wang/releases/download/v1.0.10
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 33554432 -o "$asset" "$url/$asset"
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --max-time 30 --max-filesize 1048576 -o SHA256SUMS "$url/SHA256SUMS"
+          test "$(wc -c < "$asset")" = 13904019
+          test "$(wc -c < SHA256SUMS)" = 1460
+          printf '%s  %s\n' 6af6ac4b9e1cdb4f81d5ed0dfd30e95951aea1b3996a0c8c9bdf127148c52fb1 SHA256SUMS c395a08206180c7a93b408c2b9631212f938bd40baf58a2673c8e548adb47cda "$asset" | sha256sum -c -
+          python3 -I -B - "$asset" <<'PY'
+          import pathlib,sys,tarfile,struct
+          asset=sys.argv[1]
+          expected="c395a08206180c7a93b408c2b9631212f938bd40baf58a2673c8e548adb47cda"
+          assert [r.split() for r in pathlib.Path("SHA256SUMS").read_text().splitlines() if r.split()[-1:]==[asset]]==[[expected,asset]]
+          with tarfile.open(asset,"r:gz") as archive:
+              members=archive.getmembers()
+              assert len(members) in (1,2) and len({m.name for m in members})==len(members)
+              assert set(m.name for m in members)<={"wang","libwang_host.so"}
+              member=archive.getmember("wang")
+              assert member.isfile() and 20<member.size<=128*1024*1024
+              data=archive.extractfile(member).read()
+              assert len(data)==member.size and data[:7]==b"\x7fELF\x02\x01\x01" and struct.unpack_from("<H",data,18)[0]==183
+              path=pathlib.Path("wang")
+              path.write_bytes(data)
+              path.chmod(0o755)
+          PY
+          test "$(./wang version)" = 'wang 1.0.10'
+          sha256sum wang
+          rm -- "$asset" SHA256SUMS
+      - name: Check ownership and exact runnable inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wang-mediadevices-v1010"
+          wang="$work/wang"
+          timeout 75s "$wang" check . --ownership
+          timeout 60s "$wang" test tests/MediaDevices.test.wang --list --json > "$work/inventory.json"
+          cat "$work/inventory.json"
+          python3 -I -B - "$work/inventory.json" <<'PY'
+          import json,re,sys,pathlib
+          names=re.findall(r"(?m)^@Test\s*\nfn\s+(\w+)\s*\(",pathlib.Path("tests/MediaDevices.test.wang").read_text())
+          assert len(names)==len(set(names))==12
+          data=json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert data["format"]=="wang-tests/1" and data["ok"] is True
+          assert data["files"]==1 and data["total"]==data["runnable"]==12 and data["skipped"]==0
+          assert not data.get("excluded") and len(data["tests"])==12
+          assert {case["function"] for case in data["tests"]}==set(names)
+          assert all(case["skip_reason"] is None for case in data["tests"])
+          PY
+      - name: Execute source and native strict (WBC test CLI only if supported)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wang-mediadevices-v1010"
+          wang="$work/wang"
+          timeout 80s "$wang" test tests/MediaDevices.test.wang --strict -j1 | tee "$work/source.log"
+          test "$(grep -Fxc 'result: 12 passed, 0 skipped, 0 failed, 12 total' "$work/source.log")" = 1
+          help=$("$wang" test --help)
+          if grep -Eq -- '(^|[[:space:]])--wbc([[:space:]]|$)' <<< "$help"; then
+            echo "Unexpected WBC CLI in pinned v1.0.10; review exact receipt semantics before qualification." >&2
+            exit 1
+          else
+            echo 'WBC test CLI not supported by v1.0.10; no WBC qualification claimed.'
+          fi
+          timeout 120s "$wang" test tests/MediaDevices.test.wang --native --strict -j1 | tee "$work/native.log"
+          test "$(grep -Fxc 'native: 12 passed, 0 failed, 0 unsupported, 1 file(s)' "$work/native.log")" = 1
+      - name: Positive control and private field negative
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wang-mediadevices-v1010"
+          wang="$work/wang"
+          mkdir "$work/visibility"
+          cp src/MediaDevices.wang "$work/visibility/MediaDevices.wang"
+          cd "$work/visibility"
+          cat > Control.wang <<'WANG'
+          import "./MediaDevices.wang" as MediaDevices;
+          fn main() {
+              const device = new MediaDevices.DeviceIdentity { Provider: "Mock", Identifier: "Device", Generation: 1 };
+              const registry = MediaDevices.CreateMockDeviceRegistry(1, device, 1);
+              AssertEq(registry.RegistryOwner(), 1);
+          }
+          WANG
+          timeout 40s "$wang" check Control.wang --ownership
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          control=Path("Control.wang").read_text()
+          assert control.count("AssertEq(registry.RegistryOwner(), 1);")==1
+          Path("PrivateField.wang").write_text(control.replace("AssertEq(registry.RegistryOwner(), 1);","registry.ActiveSerial = 42;"))
+          PY
+          set +e
+          timeout 40s "$wang" check PrivateField.wang --ownership > "$work/private-field.log" 2>&1
+          status=$?
+          set -e
+          cat "$work/private-field.log"
+          test "$status" -ne 0 && test "$status" -ne 124 && test "$status" -ne 137
+          grep -Ei 'field [^[:space:]]*ActiveSerial[^[:space:]]* (is |is not )?(private|inaccessible|accessible)|private field [^[:space:]]*ActiveSerial' "$work/private-field.log"
+          echo 'Actual negative access refusal, with matched positive control.'
+      - name: Remove owned temporary compiler and logs
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wang-mediadevices-v1010"
+          if test -d "$work" && test ! -L "$work"; then
+            rm -rf -- "$work"
+          fi
