@@ -170,3 +170,8 @@ def unpack_verified_unix(archive,receipt,output):
         return {"compiler":output/"wang","host":output/host}
     finally:
         if staging.is_dir() and not staging.is_symlink():shutil.rmtree(staging)
+
+def source_test_declarations(source):
+    # Preflight spelling/count only. Exact compiler checked --list inventory
+    # remains authoritative and must agree with the reviewed source names.
+    return re.findall(r"(?m)^[ \t]*@Test(?:[ \t]+|[ \t]*\r?\n[ \t]*)fn[ \t]+(\w+)[ \t]*\(",source)

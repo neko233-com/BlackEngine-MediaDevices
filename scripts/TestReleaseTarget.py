@@ -81,6 +81,10 @@ class Tests(unittest.TestCase):
         inventory=rt["bounded_release_inventory"](page);self.assertEqual(seen,[1,2]);self.assertEqual(len(inventory),31)
         with self.assertRaises(ValueError):rt["release_scope"](api_release(),api_release("v1.0.10"),inventory,TAG,REPO)
         with self.assertRaises(ValueError):rt["bounded_release_inventory"](lambda i:first if i==1 else [first[0]])
+    def test_canonical_declaration_spellings(self):
+        f=rt["source_test_declarations"]
+        self.assertEqual(f("@Test fn SameLine(){}\n@Test\nfn NextLine(){}\n  @Test\tfn Tabs(){}\n@Test\r\n  fn CRLF(){}"),["SameLine","NextLine","Tabs","CRLF"])
+        self.assertEqual(f("@test fn Legacy(){}\n@TestAlias fn Alias(){}\n@Test() fn Malformed(){}\n// @Test fn Comment(){}\n@Testfn Fused(){}"),[])
     def test_unix_payload_controls(self):
         with tempfile.TemporaryDirectory(prefix="scoped-payload-synth-") as root:
             root=pathlib.Path(root).resolve()

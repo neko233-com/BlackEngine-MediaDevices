@@ -310,7 +310,7 @@ def qualify():
     need(checked and len(set(checked))==len(checked) and sorted(checked)==observed and len(checked)<=32,"tracked test set differs from actual inventory")
     selections=[]
     for test in sorted(checked):
-        declarations=re.findall(r"(?m)^@Test\s*\nfn\s+(\w+)\s*\(",test.read_text())
+        declarations=rt["source_test_declarations"](test.read_text())
         names=set(declarations)
         need(len(names)==len(declarations)>0,"empty/duplicate source declarations")
         selections.append((test,names))
