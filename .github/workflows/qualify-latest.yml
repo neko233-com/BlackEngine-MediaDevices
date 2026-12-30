@@ -1,0 +1,101 @@
+name: Pure MediaDevices family (latest official Wang only)
+"on":
+  workflow_dispatch:
+    inputs:
+      module:
+        type: choice
+        required: true
+        options:
+          - BlackEngine-MediaDevices
+          - BlackEngine-CameraCapture
+          - BlackEngine-AudioInput
+          - BlackEngine-AudioOutput
+          - BlackEngine-MotionCapture
+      source_commit:
+        type: string
+        required: true
+        description: Exact reviewed public main commit of selected module
+      expected_tests:
+        type: string
+        required: true
+        description: Reviewed nonzero runnable test count at that commit
+      architecture:
+        type: choice
+        required: true
+        options:
+          - arm64
+          - x64
+      release_tag:
+        type: string
+        required: true
+        description: Exact latest official stable Wang tag (v1.0.11 or newer)
+      release_commit:
+        type: string
+        required: true
+        description: Exact official release tag commit
+      sums_sha256:
+        type: string
+        required: true
+        description: Exact official release SHA256SUMS SHA-256
+permissions:
+  contents: read
+concurrency:
+  group: media-qualification-${{ inputs.module }}-${{ inputs.architecture }}
+  cancel-in-progress: false
+jobs:
+  qualification:
+    if: ${{ github.repository == 'neko233-com/BlackEngine-MediaDevices' && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/main' }}
+    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    env:
+      CWANG: '0'
+      MODULE: ${{ inputs.module }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      EXPECTED_TESTS: ${{ inputs.expected_tests }}
+      QUAL_ARCH: ${{ inputs.architecture }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      RELEASE_COMMIT: ${{ inputs.release_commit }}
+      SUMS_SHA256: ${{ inputs.sums_sha256 }}
+    steps:
+      - name: Validate bounded manual selection before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$MODULE" in
+            BlackEngine-MediaDevices|BlackEngine-CameraCapture|BlackEngine-AudioInput|BlackEngine-AudioOutput|BlackEngine-MotionCapture) ;;
+            *) exit 1 ;;
+          esac
+          [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ && "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SUMS_SHA256" =~ ^[0-9a-f]{64}$ && "$EXPECTED_TESTS" =~ ^[1-9][0-9]{0,2}$ ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          case "$QUAL_ARCH" in arm64|x64) ;; *) exit 1 ;; esac
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: gate
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: neko233-com/${{ inputs.module }}
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+          path: module
+      - name: Exact latest release, locked module, native target and actual strict tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B gate/scripts/qualify-latest.py "$GITHUB_WORKSPACE/module"
+      - name: Upload bounded qualification receipts (no compiler, source or payload)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: media-qualification-${{ inputs.module }}-${{ inputs.architecture }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/media-qualification-receipts
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Clean only owned temporary work and cache
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/media-qualification-work"
+          if test -d "$work" && test ! -L "$work"; then rm -rf -- "$work"; fi

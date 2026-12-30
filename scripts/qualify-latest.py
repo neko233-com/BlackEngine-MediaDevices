@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Public standard Linux qualification; no device, service, or legacy fallback."""
+import hashlib, json, os, pathlib, re, shutil, signal, struct, subprocess, sys, tarfile, time, tomllib
+
+P = pathlib.Path
+E = os.environ
+MODULES = {
+    "BlackEngine-MediaDevices": "MediaDevices",
+    "BlackEngine-CameraCapture": "CameraCapture",
+    "BlackEngine-AudioInput": "AudioInput",
+    "BlackEngine-AudioOutput": "AudioOutput",
+    "BlackEngine-MotionCapture": "MotionCapture",
+}
+REPO = "neko233-com/wang-mig"
+DEPENDENCY = "https://github.com/neko233-com/BlackEngine-MediaDevices"
+MODULE = E["MODULE"]
+SHORT = MODULES[MODULE]
+SOURCE_COMMIT = E["SOURCE_COMMIT"]
+TAG = E["RELEASE_TAG"]
+RELEASE_COMMIT = E["RELEASE_COMMIT"]
+SUMS_SHA = E["SUMS_SHA256"]
+EXPECTED = int(E["EXPECTED_TESTS"])
+ARCH = {"arm64": "aarch64", "x64": "x86_64"}[E["QUAL_ARCH"]]
+TARGET = ARCH + "-unknown-linux-musl"
+MACHINE = {"aarch64": 183, "x86_64": 62}[ARCH]
+NATIVE = {"aarch64": "linux-arm64", "x86_64": "linux"}[ARCH]
+TEMP = P(E["RUNNER_TEMP"]).resolve(strict=True)
+WORK, RECEIPTS = TEMP / "media-qualification-work", TEMP / "media-qualification-receipts"
+ROOT = P(sys.argv[1]).resolve(strict=True)
+GATE = P(__file__).resolve().parent.parent
+MAX_LOG = 1024 * 1024
+MAX_RECEIPTS = 8 * 1024 * 1024
+
+def need(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+def exact(text, size):
+    return isinstance(text, str) and re.fullmatch(r"[0-9a-f]{" + str(size) + "}", text) is not None
+
+def save():
+    (RECEIPTS / "qualification.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+
+def receipt_bytes():
+    return sum(p.stat().st_size for p in RECEIPTS.iterdir() if p.is_file())
+
+def capture(label, args, cwd=ROOT, env=None, timeout=90, expect=0):
+    """Only own launched process group, fail closed and terminate lane on watchdog."""
+    out, err = RECEIPTS / (label + ".out"), RECEIPTS / (label + ".err")
+    with out.open("xb") as so, err.open("xb") as se:
+        proc = subprocess.Popen(list(map(str, args)), cwd=cwd, env=env, stdout=so, stderr=se, start_new_session=True)
+        end = time.monotonic() + timeout
+        while proc.poll() is None:
+            if (time.monotonic() > end or out.stat().st_size > MAX_LOG or err.stat().st_size > MAX_LOG
+                    or receipt_bytes() > MAX_RECEIPTS or shutil.disk_usage(WORK).free < 1024**3):
+                # The child leader is still ours and unreaped. Its exact
+                # group is owned. Other internal groups are not presumed
+                # retired; fail the whole lane, do not continue on timeout.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+                for path in (out, err):
+                    if path.stat().st_size > MAX_LOG:
+                        with path.open("r+b") as stream:
+                            stream.truncate(MAX_LOG)
+                receipt["steps"][label] = {"exit": proc.returncode, "watchdog": True, "stdout_sha256": digest(out), "stderr_sha256": digest(err)}
+                save()
+                raise RuntimeError(label + " bounded watchdog; lane incomplete")
+            time.sleep(.1)
+    for path in (out, err):
+        if path.stat().st_size > MAX_LOG:
+            with path.open("r+b") as stream:
+                stream.truncate(MAX_LOG)
+            raise RuntimeError(label + " log exceeded bound")
+    need(receipt_bytes() <= MAX_RECEIPTS, "aggregate receipt bound")
+    receipt["steps"][label] = {"exit": proc.returncode, "stdout_sha256": digest(out), "stderr_sha256": digest(err)}
+    save()
+    if expect == "negative":
+        need(proc.returncode > 0 and proc.returncode not in (124, 137), label + " did not refuse normally")
+    else:
+        need(proc.returncode == expect, label + " failed; exact logs retained")
+    return out.read_text()
+
+def git(root, *args):
+    return subprocess.check_output(["/usr/bin/git", "--no-replace-objects", "-C", str(root), *args], text=True, timeout=20).strip()
+
+def clean_source():
+    need(git(ROOT, "rev-parse", "HEAD") == SOURCE_COMMIT and git(ROOT, "status", "--porcelain") == "", "module checkout not exact/clean")
+
+def fetch(url, path, limit, seconds=40):
+    need(url.startswith("https://api.github.com/") or url.startswith("https://github.com/"), "unexpected download root")
+    subprocess.run(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location",
+                    "--proto", "=https", "--proto-redir", "=https", "--max-time", str(seconds),
+                    "--max-filesize", str(limit), "-o", str(path), url], check=True, timeout=seconds + 5)
+    need(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= limit, "download extent")
+
+def api(path, label):
+    target = WORK / (label + ".json")
+    fetch("https://api.github.com/repos/" + path, target, 1024 * 1024)
+    return json.loads(target.read_text())
+
+def elf(path, stock=False):
+    need(path.is_file() and not path.is_symlink() and 64 <= path.stat().st_size <= 128*1024**2, "ELF file extent")
+    data = path.read_bytes()
+    need(data[:7] == b"\x7fELF\x02\x01\x01", "ELF64 little endian")
+    kind, machine = struct.unpack_from("<HH", data, 16)
+    need(machine == MACHINE and kind in (2, 3), "wrong ELF ISA/type")
+    if stock:
+        offset = struct.unpack_from("<Q", data, 32)[0]
+        entry, count = struct.unpack_from("<HH", data, 54)
+        need(kind == 3 and entry == 56 and 0 < count <= 128 and offset + entry * count <= len(data), "stock PIE envelope")
+        headers = [struct.unpack_from("<IIQQQQQQ", data, offset + i*entry) for i in range(count)]
+        need(all(t != 3 and (f&3) != 3 and o+fs <= len(data) and fs <= ms for t,f,o,v,pa,fs,ms,al in headers), "stock ELF interp/W^X/extent")
+        dynamic = [(o, fs) for t,f,o,v,pa,fs,ms,al in headers if t == 2]
+        need(len(dynamic) == 1, "stock dynamic table")
+        o, fs = dynamic[0]
+        need(fs % 16 == 0, "dynamic entry extent")
+        for at in range(o, o+fs, 16):
+            tag, value = struct.unpack_from("<qQ", data, at)
+            need(tag != 1, "stock ELF DT_NEEDED")
+            if tag == 0:
+                break
+        else:
+            raise RuntimeError("missing dynamic terminator")
+    return {"machine": machine, "type": kind, "sha256": digest(path), "bytes": len(data)}
+
+def acquire():
+    release = api(REPO + "/releases/latest", "latest-release")
+    need(release.get("tag_name") == TAG and release.get("draft") is False and release.get("prerelease") is False and bool(release.get("published_at")), "not latest published stable release")
+    version = tuple(map(int, TAG[1:].split(".")))
+    need(version >= (1, 0, 11), "legacy Wang unsupported")
+    ref = api(REPO + "/git/ref/tags/" + TAG, "release-ref")
+    need(ref.get("ref") == "refs/tags/" + TAG, "exact release ref")
+    ref_object = ref["object"].copy()
+    obj = ref["object"]
+    for i in range(4):
+        if obj["type"] == "commit":
+            break
+        need(obj["type"] == "tag" and exact(obj["sha"], 40), "invalid annotated release ref")
+        tag = api(REPO + "/git/tags/" + obj["sha"], "release-tag-" + str(i))
+        obj = tag["object"]
+    need(obj["type"] == "commit" and obj["sha"] == RELEASE_COMMIT, "release commit pin mismatch")
+    name = "wang-" + TAG[1:] + "-" + TARGET + ".tar.gz"
+    asset_names = [a["name"] for a in release["assets"]]
+    need(len(set(asset_names)) == len(asset_names), "duplicate release asset names")
+    assets = {a["name"]: a for a in release["assets"]}
+    base = "https://github.com/" + REPO + "/releases/download/" + TAG + "/"
+    for leaf, limit in (("SHA256SUMS", 1024*1024), (name, 64*1024**2)):
+        a = assets[leaf]
+        need(a["state"] == "uploaded" and a["browser_download_url"] == base+leaf and 0 < a["size"] <= limit and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest","")), "release asset custody")
+        target = WORK / leaf
+        fetch(base + leaf, target, limit, 120)
+        need(target.stat().st_size == a["size"] and "sha256:"+digest(target) == a["digest"], "release asset digest mismatch")
+    sums = WORK / "SHA256SUMS"
+    need(digest(sums) == SUMS_SHA, "reviewed SHA256SUMS pin mismatch")
+    rows = [line.split() for line in sums.read_text().splitlines()]
+    need(all(len(r)==2 and exact(r[0],64) for r in rows) and len({r[1] for r in rows})==len(rows), "malformed/duplicate sums")
+    need([r for r in rows if r[1]==name] == [[digest(WORK/name),name]], "official exact tar manifest")
+    with tarfile.open(WORK/name,"r:gz") as archive:
+        members = archive.getmembers()
+        need(len(members) in (1,2) and len({m.name for m in members})==len(members) and set(m.name for m in members)<={"wang","libwang_host.so"} and all(m.isfile() and 0<m.size<=128*1024**2 for m in members), "unexpected compiler tar members")
+        member=archive.getmember("wang")
+        data=archive.extractfile(member).read()
+        need(len(data)==member.size, "compiler member extent")
+        wang=WORK/"wang"; wang.write_bytes(data);wang.chmod(0o755)
+    receipt["release"]={"repo":REPO,"tag":TAG,"commit":RELEASE_COMMIT,"release_id":release["id"],"ref_object":ref_object,"sums_sha256":SUMS_SHA,"archive_sha256":digest(WORK/name),"archive_bytes":(WORK/name).stat().st_size}
+    receipt["compiler"]=elf(wang)
+    (WORK/name).unlink()
+    save()
+    return wang
+
+def dependency(wang, stock, acquire_env):
+    lock = ROOT / "wang.lock"
+    manifest = tomllib.loads((ROOT/"wang.toml").read_text())
+    deps = manifest.get("dependencies", {})
+    if MODULE == "BlackEngine-MediaDevices":
+        need(not deps and not lock.exists(), "unexpected dependency or lock for base module")
+        capture("ordinary-get",[wang,"get","."],env=stock)
+        need(not lock.exists(), "base module generated unexpected lock")
+        return None
+    need(lock.is_file() and not lock.is_symlink(), "missing immutable v3 dependency lock")
+    before = digest(lock)
+    doc=tomllib.loads(lock.read_text())
+    need(doc.get("version")==3 and set(doc)=={"version","packages"} and len(doc["packages"])==1, "unsupported dependency graph")
+    entry=doc["packages"][0]
+    need(set(entry)=={"name","git","selector","tag","commit"} and entry["name"]=="MediaDevices" and entry["git"]==DEPENDENCY and entry["selector"]=="branch" and entry["tag"]=="main" and exact(entry["commit"],40), "exact MediaDevices dependency only")
+    need(set(deps)=={"MediaDevices"} and deps["MediaDevices"]=={"git":DEPENDENCY,"branch":"main"}, "canonical dependency declaration")
+    capture("exact-install",[wang,"get",".","--install","MediaDevices","--commit",entry["commit"],"--reachable"],env=acquire_env,timeout=120)
+    need(digest(lock)==before, "exact installation changed reviewed lock")
+    capture("ordinary-get",[wang,"get","."],env=stock)
+    need(digest(lock)==before, "ordinary get changed reviewed lock")
+    receipt["dependency"]={"alias":"MediaDevices","commit":entry["commit"],"lock_sha256":before}
+    save()
+    return before
+
+def test_results(text, scope, test, expected_count, names, modules):
+    doc=json.loads(text)
+    expected={"files":1,"passed":expected_count,"failed":0,"skipped":0,"unsupported":0,"total":expected_count}
+    need(doc["format"]=="wang-tests-result/1" and doc["scope"]==scope and doc["ok"] is True and doc["counts"]==expected and not doc["diagnostics"], "strict result aggregate")
+    rows=doc["files"]
+    need(len(rows)==1 and rows[0]["file"]==test.name and not rows[0]["excluded"] and not rows[0]["diagnostics"] and rows[0]["counts"]=={k:v for k,v in expected.items() if k!="files"}, "strict file receipt")
+    cases=rows[0]["cases"]
+    need(len(cases)==expected_count and all(c["status"]=="pass" and c["skip_reason"] is None and not c["diagnostics"] for c in cases), "strict terminal case statuses")
+    need({(c["name"],c["module"]) for c in cases}==modules and {c["name"] for c in cases}==names, "case identities differ from checked inventory")
+
+def qualify():
+    need(E["GITHUB_ACTIONS"]=="true" and E["GITHUB_REPOSITORY"]=="neko233-com/BlackEngine-MediaDevices" and E["GITHUB_REF"]=="refs/heads/main", "only exact public hosted workflow")
+    need(git(GATE,"rev-parse","HEAD")==E["GITHUB_SHA"] and git(GATE,"status","--porcelain")=="", "qualification source changed")
+    need(exact(SOURCE_COMMIT,40) and exact(RELEASE_COMMIT,40) and exact(SUMS_SHA,64) and 1<=EXPECTED<=999 and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+",TAG), "invalid qualification pin")
+    need(os.uname().machine==ARCH and E["RUNNER_ARCH"]=={"aarch64":"ARM64","x86_64":"X64"}[ARCH], "runner architecture mismatch")
+    source_repo="neko233-com/"+MODULE
+    meta=api(source_repo,"source-repo")
+    need(meta["full_name"]==source_repo and meta["visibility"]=="public" and meta["private"] is False and meta["default_branch"]=="main", "source repository scope")
+    main=api(source_repo+"/git/ref/heads/main","source-main")
+    need(main["ref"]=="refs/heads/main" and main["object"]["type"]=="commit" and main["object"]["sha"]==SOURCE_COMMIT, "source pin is not reviewed current main")
+    clean_source()
+    receipt["gate"]={"commit":E["GITHUB_SHA"],"tree":git(GATE,"rev-parse","HEAD^{tree}"),"run_id":E["GITHUB_RUN_ID"],"run_attempt":E["GITHUB_RUN_ATTEMPT"]}
+    receipt["source_tree"]=git(ROOT,"rev-parse","HEAD^{tree}")
+    receipt["host"]={"os":os.uname().sysname,"architecture":os.uname().machine,"kernel":os.uname().release,"runner_arch":E["RUNNER_ARCH"],"cwang":"0"}
+    test_root=ROOT/"tests"
+    need(test_root.is_dir() and not test_root.is_symlink(),"invalid test root")
+    tracked=[p for p in git(ROOT,"ls-files","-z","--","tests").split("\0") if p]
+    checked=[]
+    for leaf in tracked:
+        file=ROOT/leaf
+        need(not file.is_symlink(),"symlink in tracked tests")
+        if not leaf.endswith(".test.wang"):
+            continue
+        need(file.is_file() and file.resolve()==file and file.is_relative_to(test_root),"unsafe tracked test path")
+        checked.append(file)
+    observed=sorted(p for p in test_root.rglob("*.test.wang"))
+    need(checked and len(set(checked))==len(checked) and sorted(checked)==observed and len(checked)<=32,"tracked test set differs from actual inventory")
+    selections=[]
+    for test in sorted(checked):
+        declarations=re.findall(r"(?m)^@Test\s*\nfn\s+(\w+)\s*\(",test.read_text())
+        names=set(declarations)
+        need(len(names)==len(declarations)>0,"empty/duplicate source declarations")
+        selections.append((test,names))
+    need(sum(len(names) for _,names in selections)==EXPECTED,"reviewed total declaration count mismatch")
+    wang=acquire()
+    home=WORK/"home";home.mkdir()
+    empty=WORK/"empty-path";empty.mkdir()
+    stock_base={"PATH":str(empty),"HOME":str(home),"WANG_HOME":str(home/"wang"),"CWANG":"0","LANG":"C.UTF-8","TZ":"UTC","TMPDIR":str(WORK)}
+    git_config={"GIT_TERMINAL_PROMPT":"0","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1"}
+    acquire_env={**stock_base,**git_config,"PATH":"/usr/bin:/bin"}
+    stock=stock_base
+    if MODULE != "BlackEngine-MediaDevices":
+        # Installed-v3 source custody reads Git config and object identity on
+        # every load. Allow that exact Git executable only, no compiler/SDK.
+        # Deny Git transports after the explicit named-branch acquisition.
+        git_only=WORK/"git-only";git_only.mkdir()
+        need(P("/usr/bin/git").is_file() and os.access("/usr/bin/git",os.X_OK),"required trusted Git executable")
+        (git_only/"git").symlink_to("/usr/bin/git")
+        stock={**stock_base,**git_config,"PATH":str(git_only),"GIT_ALLOW_PROTOCOL":"","GIT_CONFIG_COUNT":"1","GIT_CONFIG_KEY_0":"protocol.allow","GIT_CONFIG_VALUE_0":"never"}
+    receipt["source_custody_tools"]={"post_acquisition":"git-only, transports disabled" if stock is not stock_base else "empty PATH","native_abi_probe":"empty PATH"}
+    need(capture("version",[wang,"version"],env=stock_base).strip()=="wang "+TAG[1:],"exact latest compiler version")
+    target=json.loads(capture("targets",[wang,"targets","--json"],env=stock_base))
+    rows=[r for r in target["native"] if r["name"]==NATIVE and r["triple"]==TARGET]
+    need(target["format"]=="wang-targets/1" and target["host"]==ARCH+"-linux" and len(rows)==1 and rows[0]["cwang"]=="0" and rows[0]["toolchain"] in ("in-tree-elf-experimental","in-tree-elf") and rows[0]["compiler_setting"] is None,"stock native target")
+    receipt["provider"]=rows[0]["toolchain"];save()
+    lock_hash=dependency(wang,stock,acquire_env)
+    capture("ownership",[wang,"check",".","--ownership"],env=stock)
+    receipt["inventory"]=[]
+    for index,(test,names) in enumerate(selections):
+        label=f"case-{index:02}"
+        expected_count=len(names)
+        d=json.loads(capture(label+"-inventory",[wang,"test",test,"--list","--json"],env=stock))
+        need(d["format"]=="wang-tests/1" and d["ok"] is True and d["files"]==1 and d["total"]==d["runnable"]==expected_count and d["skipped"]==0 and not d["excluded"] and not d["diagnostics"],"checked runnable inventory")
+        need(len(d["tests"])==expected_count and all(c["skip_reason"] is None and c["file"]==test.name for c in d["tests"]) and {c["function"] for c in d["tests"]}==names,"inventory case names")
+        modules={(c["function"],c["module"]) for c in d["tests"]}
+        need(len(modules)==expected_count,"duplicate inventory case")
+        receipt["inventory"].append({"file":test.relative_to(ROOT).as_posix(),"source_sha256":digest(test),"cases":[{"function":name,"module":module} for name,module in sorted(modules)]})
+        save()
+        for scope,args in (("executed-vm-tests",[]),("executed-wbc-tests",["--wbc","--wbc-timeout-ms","10000"])):
+            test_results(capture(label+"-"+scope,[wang,"test",test,"--strict","--result-json","-j1",*args],env=stock,timeout=120),scope,test,expected_count,names,modules)
+        native=capture(label+"-native",[wang,"test",test,"--native","--strict","-v","-j1","--native-timeout-ms","60000"],env=stock,timeout=150)
+        need(native.splitlines().count(f"native: {expected_count} passed, 0 failed, 0 unsupported, 1 file(s)")==1,"native exact strict aggregate")
+        got=re.findall(r"(?m)^test (\w+) \.\.\. ok$",native)
+        need(len(got)==expected_count and set(got)==names,"native checked receipt identities")
+    need(sum(len(row["cases"]) for row in receipt["inventory"])==EXPECTED,"final exact tested union")
+    probe=WORK/"NativeProbe.wang"
+    probe.write_text('fn main(){const p=Runtime.Platform();AssertEq(Json.AsString(Json.Get(p,"os")),"linux");AssertEq(Json.AsString(Json.Get(p,"arch")),"'+ARCH+'");AssertEq(Json.AsString(Json.Get(p,"target")),"'+TARGET+'");AssertEq(Json.AsI64(Json.Get(p,"pointer_bits")),64);Io.Println("native-target-ok");}\n')
+    dest=WORK/"native-probe"
+    capture("native-abi-build",[wang,"build-bin",probe,"--backend","native","--target",NATIVE,"--no-plugins","-o",dest],env=stock_base)
+    exe=dest/"NativeProbe"
+    need(json.loads((dest/"wang.pack.json").read_text())["target"]=="bin-aot","native pack target")
+    receipt["generated_native"]=elf(exe,stock=True);save()
+    need(capture("native-abi-run",[exe],env=stock_base,timeout=20).splitlines()==["native-target-ok"],"native target runtime")
+    if MODULE=="BlackEngine-MediaDevices":
+        fixture=WORK/"visibility";fixture.mkdir()
+        shutil.copyfile(ROOT/"src/MediaDevices.wang",fixture/"MediaDevices.wang")
+        for leaf in ("PositiveControl","PrivateMockRegistry","ReadonlyDescriptor"):
+            shutil.copyfile(ROOT/"tests/fixtures"/(leaf+".wang.txt"),fixture/(leaf+".wang"))
+        capture("visibility-positive",[wang,"check",fixture/"PositiveControl.wang","--ownership"],cwd=fixture,env=stock)
+        capture("visibility-private-negative",[wang,"check",fixture/"PrivateMockRegistry.wang","--ownership"],cwd=fixture,env=stock,expect="negative")
+        private=(RECEIPTS/"visibility-private-negative.err").read_text()+(RECEIPTS/"visibility-private-negative.out").read_text()
+        need("private field `ActiveSerial`" in private,"exact private-field diagnostic")
+        capture("visibility-readonly-negative",[wang,"check",fixture/"ReadonlyDescriptor.wang","--ownership"],cwd=fixture,env=stock,expect="negative")
+        readonly=(RECEIPTS/"visibility-readonly-negative.err").read_text()+(RECEIPTS/"visibility-readonly-negative.out").read_text()
+        need(re.search(r"(?i)(readonly|read-only).*Generation|Generation.*(readonly|read-only)",readonly),"exact readonly-field diagnostic")
+    if lock_hash is None:
+        need(not (ROOT/"wang.lock").exists(),"unexpected lock created")
+    else:
+        need(digest(ROOT/"wang.lock")==lock_hash,"checked lock changed")
+    clean_source()
+    need(digest(wang)==receipt["compiler"]["sha256"],"compiler changed during gate")
+    # Verify latest still exact after tests, no stale successful certification.
+    latest=api(REPO+"/releases/latest","latest-after")
+    need(latest.get("id")==receipt["release"]["release_id"] and latest.get("tag_name")==TAG and latest.get("draft") is False and latest.get("prerelease") is False,"latest release changed during gate")
+    after_ref=api(REPO+"/git/ref/tags/"+TAG,"release-ref-after")
+    need(after_ref.get("ref")=="refs/tags/"+TAG and after_ref.get("object")==receipt["release"]["ref_object"],"release tag changed during gate")
+    after_assets={a["name"]:a for a in latest["assets"]}
+    name="wang-"+TAG[1:]+"-"+TARGET+".tar.gz"
+    need(after_assets["SHA256SUMS"]["digest"]=="sha256:"+SUMS_SHA and after_assets[name]["digest"]=="sha256:"+receipt["release"]["archive_sha256"],"release asset identity changed")
+    current_main=api(source_repo+"/git/ref/heads/main","source-main-after")
+    need(current_main["object"]["sha"]==SOURCE_COMMIT,"module main changed during gate; exact historical logs only")
+    receipt["qualification"]="pure module exact source/WBC/native strict; no physical device or performance qualification"
+    receipt["passed"]=True;save()
+
+need(not WORK.exists() and not RECEIPTS.exists(),"qualification temporary paths must be fresh")
+WORK.mkdir();RECEIPTS.mkdir()
+receipt={"format":"blackengine-media-qualification/1","module":MODULE,"source_commit":SOURCE_COMMIT,"architecture":ARCH,"expected_tests":EXPECTED,"passed":False,"steps":{}}
+save()
+try:
+    qualify()
+except Exception as exc:
+    receipt["error"]=str(exc)[:2048]
+    save()
+    raise
