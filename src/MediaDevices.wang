@@ -48,6 +48,26 @@ pub class AudioBlock {
     readonly Bytes: bytes;
 }
 
+// Provider-normalized angular velocity in SI radians/second, not orientation.
+// Right-handed natural device coordinates: +X right, +Y up, +Z out of the
+// display. A provider must convert its native frame before publication.
+pub class GyroscopeSample {
+    readonly TimestampNanoseconds: int64;
+    readonly Sequence: int64;
+    readonly AngularVelocityX: float64;
+    readonly AngularVelocityY: float64;
+    readonly AngularVelocityZ: float64;
+}
+
+pub fn IsValidGyroscopeSample(sample: GyroscopeSample) -> bool {
+    if (sample.TimestampNanoseconds < 0 || sample.Sequence <= 0) { return false; }
+    const x = sample.AngularVelocityX;
+    const y = sample.AngularVelocityY;
+    const z = sample.AngularVelocityZ;
+    // Finite only; no fabricated sensor-specific range or accuracy.
+    return x - x == 0.0 && y - y == 0.0 && z - z == 0.0;
+}
+
 fn IsValidDeviceParts(provider: string, identifier: string, generation: int64) -> bool {
     return provider.Len() > 0 && provider.Len() <= 128 &&
         identifier.Len() > 0 && identifier.Len() <= 256 && generation > 0;
@@ -137,7 +157,7 @@ pub class MockDeviceRegistry {
     }
 
     fn IsReady() -> bool {
-        return self.Owner > 0 && self.Kind >= 1 && self.Kind <= 3 &&
+        return self.Owner > 0 && self.Kind >= 1 && self.Kind <= 4 &&
             IsValidDeviceParts(self.Provider, self.Identifier, self.CurrentGeneration);
     }
 
@@ -293,9 +313,17 @@ pub class MockDeviceRegistry {
             !IsValidAudioBlock(block)) { return false; }
         return self.AcceptPosition(block.Sequence, block.TimestampNanoseconds);
     }
+
+    // Same authority/cursor as camera/audio. Validation is side-effect free;
+    // a rejected sample never consumes its sequence. No sample is retained.
+    pub fn AcceptGyroscopeSample(session: DeviceSession, sample: GyroscopeSample) -> bool {
+        if (self.SessionKind(session) != 4 || self.ActiveState != 2 ||
+            !IsValidGyroscopeSample(sample)) { return false; }
+        return self.AcceptPosition(sample.Sequence, sample.TimestampNanoseconds);
+    }
 }
 
-// DeviceKind: 1 Camera; 2 AudioInput; 3 AudioOutput. Invalid configuration
+// DeviceKind: 1 Camera; 2 AudioInput; 3 AudioOutput; 4 Gyroscope. Invalid configuration
 // yields a registry that can never grant a lease or create a live session.
 pub fn CreateMockDeviceRegistry(owner: int64, device: DeviceIdentity, kind: int32) -> MockDeviceRegistry {
     return new MockDeviceRegistry {

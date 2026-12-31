@@ -1,0 +1,98 @@
+import "../src/MediaDevices.wang" as MediaDevices;
+
+fn GyroscopeIdentity(generation: int64) -> MediaDevices.DeviceIdentity {
+    return new MediaDevices.DeviceIdentity {
+        Provider: "MockMotion", Identifier: "GyroscopeA", Generation: generation
+    };
+}
+
+fn Sample(sequence: int64, timestamp: int64, x: float64, y: float64, z: float64) -> MediaDevices.GyroscopeSample {
+    return new MediaDevices.GyroscopeSample {
+        TimestampNanoseconds: timestamp, Sequence: sequence,
+        AngularVelocityX: x, AngularVelocityY: y, AngularVelocityZ: z
+    };
+}
+
+@Test
+fn GyroscopeFiniteAndMonotonicAdmission() {
+    const registry = MediaDevices.CreateMockDeviceRegistry(31, GyroscopeIdentity(1), 4);
+    const lease = registry.Grant();
+    const session = registry.Open(lease);
+    AssertEq(registry.PermissionKind(lease), 4);
+    AssertEq(registry.SessionKind(session), 4);
+    const good = Sample(1, 10, 0.0, -1.5, 2.0);
+    Assert(MediaDevices.IsValidGyroscopeSample(good));
+    Assert(!registry.AcceptGyroscopeSample(session, good));
+    Assert(registry.Start(session));
+    const infinity = Math.Float64FromBits(0x7ff0000000000000 as uint64);
+    const nan = Math.Float64FromBits(0x7ff8000000000000 as uint64);
+    Assert(!MediaDevices.IsValidGyroscopeSample(Sample(1, 10, infinity, 0.0, 0.0)));
+    Assert(!MediaDevices.IsValidGyroscopeSample(Sample(1, 10, 0.0, nan, 0.0)));
+    Assert(!MediaDevices.IsValidGyroscopeSample(Sample(1, 10, 0.0, 0.0, infinity)));
+    Assert(!registry.AcceptGyroscopeSample(session, Sample(1, 10, 0.0, nan, 0.0)));
+    Assert(!registry.AcceptGyroscopeSample(session, Sample(0, 10, 0.0, 0.0, 0.0)));
+    Assert(!registry.AcceptGyroscopeSample(session, Sample(1, -1, 0.0, 0.0, 0.0)));
+    Assert(registry.AcceptGyroscopeSample(session, good));
+    Assert(!registry.AcceptGyroscopeSample(session, good));
+    Assert(!registry.AcceptGyroscopeSample(session, Sample(2, 9, 0.0, 0.0, 0.0)));
+    // Equal monotonic-clock samples may occur; sequence still advances.
+    Assert(registry.AcceptGyroscopeSample(session, Sample(2, 10, 0.0, 0.0, 0.0)));
+    Assert(registry.Pause(session));
+    Assert(!registry.AcceptGyroscopeSample(session, Sample(3, 11, 0.0, 0.0, 0.0)));
+    Assert(registry.Start(session));
+    Assert(registry.AcceptGyroscopeSample(session, Sample(3, 11, 0.0, 0.0, 0.0)));
+}
+
+@Test
+fn GyroscopeRejectsForeignRevokedAndStaleGeneration() {
+    const first = MediaDevices.CreateMockDeviceRegistry(31, GyroscopeIdentity(1), 4);
+    const second = MediaDevices.CreateMockDeviceRegistry(32, GyroscopeIdentity(1), 4);
+    const lease = first.Grant();
+    const one = first.Open(lease);
+    const two = second.Open(second.Grant());
+    Assert(first.Start(one));
+    Assert(second.Start(two));
+    AssertEq(one.Serial, two.Serial);
+    const sample = Sample(1, 5, 1.0, 0.0, 0.0);
+    Assert(!second.AcceptGyroscopeSample(one, sample));
+    Assert(second.AcceptGyroscopeSample(two, sample));
+    Assert(first.Revoke(lease));
+    Assert(!first.AcceptGyroscopeSample(one, sample));
+    Assert(first.AdvanceGeneration());
+    const renewed = first.Open(first.Grant());
+    Assert(first.Start(renewed));
+    AssertEq(renewed.Device.Generation, 2);
+    Assert(!first.AcceptGyroscopeSample(one, sample));
+    Assert(first.AcceptGyroscopeSample(renewed, sample));
+    Assert(first.Close(renewed));
+    Assert(!first.AcceptGyroscopeSample(renewed, Sample(2, 6, 1.0, 0.0, 0.0)));
+}
+
+@Test
+fn GyroscopeWrongCarrierCannotAdvanceCursor() {
+    const gyro = MediaDevices.CreateMockDeviceRegistry(31, GyroscopeIdentity(1), 4);
+    const gyroSession = gyro.Open(gyro.Grant());
+    Assert(gyro.Start(gyroSession));
+    const sample = Sample(1, 1, 0.0, 0.0, 0.0);
+    const audio = new MediaDevices.AudioBlock {
+        Format: new MediaDevices.AudioFormat {
+            SampleRate: 48000, Channels: 1, SampleFormat: 1, FramesPerBlock: 1, ByteCount: 2
+        }, TimestampNanoseconds: 1, Sequence: 1, Bytes: Bytes.New(2)
+    };
+    const video = new MediaDevices.VideoFrame {
+        Format: new MediaDevices.VideoFormat {
+            Width: 1, Height: 1, PixelFormat: 1, Stride: 1, ByteCount: 1
+        }, TimestampNanoseconds: 1, Sequence: 1, Bytes: Bytes.New(1)
+    };
+    Assert(!gyro.AcceptAudioBlock(gyroSession, audio));
+    Assert(!gyro.AcceptVideoFrame(gyroSession, video));
+    Assert(gyro.AcceptGyroscopeSample(gyroSession, sample));
+    for kind in 1..4 {
+        const media = MediaDevices.CreateMockDeviceRegistry((40 + kind) as int64, GyroscopeIdentity(1), kind);
+        const session = media.Open(media.Grant());
+        Assert(media.Start(session));
+        Assert(!media.AcceptGyroscopeSample(session, sample));
+        if (kind == 1) { Assert(media.AcceptVideoFrame(session, video)); }
+        else { Assert(media.AcceptAudioBlock(session, audio)); }
+    }
+}

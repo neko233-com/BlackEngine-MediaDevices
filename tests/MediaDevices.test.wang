@@ -29,7 +29,7 @@ fn InvalidAndStaleIdentity() {
 @Test
 fn InvalidConfigurationCannotGrant() {
     const owner = MediaDevices.CreateMockDeviceRegistry(0, CameraIdentity(1), 1);
-    const kind = MediaDevices.CreateMockDeviceRegistry(1, CameraIdentity(1), 4);
+    const kind = MediaDevices.CreateMockDeviceRegistry(1, CameraIdentity(1), 5);
     AssertEq(owner.Grant().Serial, 0);
     AssertEq(kind.Grant().Serial, 0);
 }
