@@ -1,0 +1,143 @@
+// Pure interleaved PCM metadata; caller snapshots are never OS/device authority.
+pub const Pcm16: int32 = 1;
+pub const Float32: int32 = 2;
+pub const PackedPcm24: int32 = 3;
+pub const Pcm24In32Left: int32 = 4;
+pub const Pcm32: int32 = 5;
+pub const Shared: int32 = 1;
+pub const Exclusive: int32 = 2;
+pub const Input: int32 = 1;
+pub const Output: int32 = 2;
+pub const Continuous: int32 = 0;
+pub const Gap: int32 = 1;
+pub const ClockReset: int32 = 2;
+const MaxI64: int64 = 9223372036854775807;
+const Billion: int64 = 1000000000;
+
+// Supported speaker positions use WAVEFORMATEXTENSIBLE bits 0-10.
+// Interleaving is explicitly ascending set bit order (not implicit count order).
+pub class Profile {
+    readonly Rate: int32;
+    readonly Channels: int32;
+    readonly SpeakerMask: int32;
+    readonly Encoding: int32;
+    readonly ValidBits: int32;
+    readonly ContainerBits: int32;
+    readonly Frames: int32;
+    readonly ByteCount: int64;
+    readonly Mode: int32;
+}
+
+pub class Stamp {
+    readonly Owner: int64;
+    readonly Device: int64;
+    readonly Generation: int64;
+    readonly Revision: int64;
+    readonly Direction: int32;
+    readonly ClockDomain: int64;
+    readonly ClockEpoch: int64;
+}
+
+pub fn IsValidProfile(p: Profile) -> bool {
+    if (p.Rate < 8000 || p.Rate > 384000 || p.Channels < 1 || p.Channels > 8 ||
+        p.Frames < 1 || p.Frames > 8192 || p.SpeakerMask < 1 || p.SpeakerMask > 2047 ||
+        (p.Mode != Shared && p.Mode != Exclusive)) { return false; }
+    var bits = p.SpeakerMask;
+    var count: int32 = 0;
+    while (bits > 0) {
+        count += bits % 2;
+        bits = bits / 2;
+    }
+    if (count != p.Channels) { return false; }
+    var valid: int32 = 0;
+    var container: int32 = 0;
+    if (p.Encoding == Pcm16) { valid = 16; container = 16; }
+    if (p.Encoding == Float32 || p.Encoding == Pcm32) { valid = 32; container = 32; }
+    if (p.Encoding == PackedPcm24) { valid = 24; container = 24; }
+    if (p.Encoding == Pcm24In32Left) { valid = 24; container = 32; }
+    return valid != 0 && p.ValidBits == valid && p.ContainerBits == container &&
+        p.ByteCount == (p.Channels as int64) * (p.Frames as int64) * ((container / 8) as int64);
+}
+
+// Returns one speaker bit per interleaved channel, or zero for refusal.
+pub fn ChannelSpeaker(p: Profile, index: int32) -> int32 {
+    if (!IsValidProfile(p) || index < 0 || index >= p.Channels) { return 0; }
+    var pos: int32 = 0;
+    var bit: int32 = 1;
+    var mask = p.SpeakerMask;
+    while (mask > 0) {
+        if (mask % 2 == 1) {
+            if (pos == index) { return bit; }
+            pos += 1;
+        }
+        mask = mask / 2;
+        bit = bit * 2;
+    }
+    return 0;
+}
+
+pub fn SameProfile(a: Profile, b: Profile) -> bool {
+    return a.Rate == b.Rate && a.Channels == b.Channels && a.SpeakerMask == b.SpeakerMask &&
+        a.Encoding == b.Encoding && a.ValidBits == b.ValidBits && a.ContainerBits == b.ContainerBits &&
+        a.Frames == b.Frames && a.ByteCount == b.ByteCount && a.Mode == b.Mode;
+}
+
+pub fn IsValidStamp(s: Stamp) -> bool {
+    return s.Owner > 0 && s.Device > 0 && s.Generation > 0 && s.Revision > 0 &&
+        (s.Direction == Input || s.Direction == Output) && s.ClockDomain > 0 && s.ClockEpoch > 0;
+}
+pub fn SameStamp(a: Stamp, b: Stamp) -> bool {
+    return IsValidStamp(a) && IsValidStamp(b) && a.Owner == b.Owner && a.Device == b.Device &&
+        a.Generation == b.Generation && a.Revision == b.Revision && a.Direction == b.Direction &&
+        a.ClockDomain == b.ClockDomain && a.ClockEpoch == b.ClockEpoch;
+}
+
+// Validate the complete snapshot before returning any match; exact tuples only.
+pub fn FindExact(current: Stamp, snapshot: Stamp, rows: List<Profile>, requested: Profile) -> int32 {
+    if (!SameStamp(current, snapshot) || !IsValidProfile(requested) || rows.Len() < 1 || rows.Len() > 64) { return -1; }
+    var result: int32 = 0;
+    for i in 0..rows.Len() {
+        if (!IsValidProfile(rows.Get(i))) { return -1; }
+        for j in 0..i {
+            if (SameProfile(rows.Get(i), rows.Get(j))) { return -1; }
+        }
+        if (SameProfile(rows.Get(i), requested)) { result = i + 1; }
+    }
+    return result;
+}
+
+// Explicit caller-chosen alternate tuple; no conversion, automatic fallback or authorization.
+// Return one-based advertised index, zero absent, negative invalid/primary already exact.
+pub fn FindExplicitAlternate(current: Stamp, snapshot: Stamp, rows: List<Profile>, requested: Profile, alternate: Profile) -> int32 {
+    if (FindExact(current, snapshot, rows, requested) != 0) { return -1; }
+    return FindExact(current, snapshot, rows, alternate);
+}
+
+// Nominal frame-index time at a caller-supplied same-domain anchor. Not hardware calibration.
+// Floors the rational once, not once per frame or block, and rejects all signed overflow.
+pub fn FrameNanoseconds(current: Stamp, anchor: Stamp, profile: Profile,
+                         baseFrame: int64, baseNs: int64, frame: int64) -> int64 {
+    if (!SameStamp(current, anchor) || !IsValidProfile(profile) ||
+        baseFrame < 0 || baseNs < 0 || frame < baseFrame) { return -1; }
+    const delta = frame - baseFrame;
+    const rate = profile.Rate as int64;
+    const seconds = delta / rate;
+    const remainder = delta % rate;
+    const tail = (remainder * Billion) / rate;
+    const room = MaxI64 - baseNs;
+    if (tail > room || seconds > (room - tail) / Billion) { return -1; }
+    return baseNs + seconds * Billion + tail;
+}
+
+// This is a relation on caller-observed clocks, never a guarantee that hardware ran.
+// Any explicit gap/reset, mismatched domain/epoch or non-adjacent whole block refuses.
+pub fn IsContinuousBlock(current: Stamp, previous: Stamp, profile: Profile, previousProfile: Profile,
+                           previousFrame: int64, nextFrame: int64,
+                           previousNs: int64, nextNs: int64,
+                           previousSequence: int64, nextSequence: int64, flag: int32) -> bool {
+    if (!SameStamp(current, previous) || !IsValidProfile(profile) || !IsValidProfile(previousProfile) || !SameProfile(profile, previousProfile) || flag != Continuous ||
+        previousFrame < 0 || nextFrame < 0 || previousNs < 0 || nextNs < previousNs ||
+        previousSequence < 1 || previousSequence == MaxI64 || nextSequence != previousSequence + 1) { return false; }
+    const frames = profile.Frames as int64;
+    return previousFrame <= MaxI64 - frames && nextFrame == previousFrame + frames;
+}

@@ -1,0 +1,9 @@
+# MediaDevices AudioProfile 0.1.0 (private candidate)
+
+Pure, independently versioned metadata for Wang 1.0.11 and BlackEngine >=0.5.0. No engine runtime dependency, device calls, microphone permission, real clock calibration, sample conversion, or bit-perfect hardware claim. Root MediaDevices v0.1.0 and its fixed PCM16/Float32 descriptors remain untouched.
+
+Profiles explicitly describe an interleaved little-endian sample container (16-bit integer, packed24, signed24 left-aligned in 32, signed32, float32), precision, rate 8–384kHz, 1–8 channels using ascending known speaker mask bits, exact frames/bytes, shared/exclusive request mode. Capability snapshots are a caller-supplied list of 1–64 complete exact tuples. A valid individual profile is not evidence of support. No Cartesian inference, automatic conversion or fallback. FindExact returns -1 invalid, 0 unavailable, or one-based original row. ExplicitAlternate requires primary unavailable and exact caller-chosen alternate in the same fully valid snapshot. Return index is not permission or actual negotiation.
+
+Owner/device/generation/revision/direction/clock domain/epoch must all match. IDs are caller-controlled structural namespace, not authenticated OS grants. FrameNanoseconds computes a nominal floor from a single same-epoch anchor, rejecting overflow; observed clock timestamps must be independently correlated by a future typed host. IsContinuousBlock rejects discontinuity flags, skipped sequence/frame, clock resets and stale stamps; it does not prove actual device timing.
+
+Future native host must expose actual exact supported tuples, selected endpoint, independently consented mic, shared mix vs exclusive physical format, actual accepted format and clock/lease ownership; no Hires/bit-perfect promise from this package.

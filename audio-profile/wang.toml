@@ -1,0 +1,6 @@
+[package]
+name = "blackengine-media-audio-profile"
+version = "0.1.0"
+entry = "src/AudioProfile.wang"
+description = "Pure high resolution PCM capability and clock contract"
+authors = ["Neko"]

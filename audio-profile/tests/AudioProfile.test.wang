@@ -1,0 +1,101 @@
+import "../src/AudioProfile.wang" as AudioProfile;
+
+fn P(rate:int32,ch:int32,mask:int32,encoding:int32,valid:int32,container:int32,frames:int32,byteCount:int64,mode:int32)->AudioProfile.Profile {
+    return new AudioProfile.Profile{Rate:rate,Channels:ch,SpeakerMask:mask,Encoding:encoding,ValidBits:valid,ContainerBits:container,Frames:frames,ByteCount:byteCount,Mode:mode};
+}
+fn S(owner:int64,device:int64,generation:int64,revision:int64,direction:int32,domain:int64,epoch:int64)->AudioProfile.Stamp {
+    return new AudioProfile.Stamp{Owner:owner,Device:device,Generation:generation,Revision:revision,Direction:direction,ClockDomain:domain,ClockEpoch:epoch};
+}
+fn Current()->AudioProfile.Stamp{return S(4,8,12,5,AudioProfile.Output,21,9);}
+fn Hi96()->AudioProfile.Profile{return P(96000,2,3,AudioProfile.PackedPcm24,24,24,3,18,AudioProfile.Exclusive);}
+fn Hi192()->AudioProfile.Profile{return P(192000,6,63,AudioProfile.Pcm24In32Left,24,32,2,48,AudioProfile.Exclusive);}
+fn Shared48()->AudioProfile.Profile{return P(48000,2,3,AudioProfile.Float32,32,32,4,32,AudioProfile.Shared);}
+fn Rows()->List<AudioProfile.Profile>{
+    const rows:List<AudioProfile.Profile> = List.New();
+    rows.Push(Hi96()); rows.Push(Hi192()); rows.Push(Shared48()); return rows;
+}
+@Test fn HighResolutionFormatAndChannels(){
+    const p=Hi96(); const padded=Hi192();
+    Assert(AudioProfile.IsValidProfile(p)); Assert(AudioProfile.IsValidProfile(padded));
+    Assert(!AudioProfile.SameProfile(p,padded));
+    AssertEq(AudioProfile.ChannelSpeaker(p,0),1); AssertEq(AudioProfile.ChannelSpeaker(p,1),2);
+    AssertEq(AudioProfile.ChannelSpeaker(padded,5),32);
+    const surround=P(384000,8,1599,AudioProfile.Pcm32,32,32,8,256,AudioProfile.Exclusive);
+    Assert(AudioProfile.IsValidProfile(surround));
+    AssertEq(AudioProfile.ChannelSpeaker(surround,5),32); AssertEq(AudioProfile.ChannelSpeaker(surround,6),512); AssertEq(AudioProfile.ChannelSpeaker(surround,7),1024);
+    AssertEq(AudioProfile.ChannelSpeaker(surround,8),0); AssertEq(AudioProfile.ChannelSpeaker(surround,-1),0);
+    const rates:List<int32> = List.New(); rates.Push(8000); rates.Push(44100); rates.Push(48000); rates.Push(88200); rates.Push(96000); rates.Push(176400); rates.Push(192000); rates.Push(352800); rates.Push(384000);
+    for i in 0..rates.Len(){Assert(AudioProfile.IsValidProfile(P(rates.Get(i),1,4,AudioProfile.Pcm16,16,16,1,2,AudioProfile.Shared)));}
+}
+@Test fn MalformedPrecisionLayoutSizes(){
+    Assert(!AudioProfile.IsValidProfile(P(7999,1,4,1,16,16,1,2,1)));
+    Assert(!AudioProfile.IsValidProfile(P(384001,1,4,1,16,16,1,2,1)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,4,3,24,24,3,18,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,2049,3,24,24,3,18,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,3,24,32,3,24,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,4,32,32,3,24,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,4,24,32,3,18,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,2,24,32,3,24,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,6,24,24,3,18,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,3,24,24,8193,49158,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,3,24,24,0,0,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,3,24,24,3,9223372036854775807,2)));
+    Assert(!AudioProfile.IsValidProfile(P(96000,2,3,3,24,24,3,18,3)));
+}
+@Test fn ExactTupleNotCartesianAndExplicitAlternate(){
+    const rows=Rows(); const s=Current(); const stamp=Current(); const p=Hi96();const p2=Hi192();
+    AssertEq(AudioProfile.FindExact(s,stamp,rows,p),1);
+    AssertEq(AudioProfile.FindExact(s,stamp,rows,p2),2);
+    const cross=P(96000,6,63,4,24,32,2,48,2);
+    Assert(AudioProfile.IsValidProfile(cross)); AssertEq(AudioProfile.FindExact(s,stamp,rows,cross),0);
+    const high=P(384000,2,3,3,24,24,3,18,2);
+    Assert(AudioProfile.IsValidProfile(high));AssertEq(AudioProfile.FindExact(s,stamp,rows,high),0);
+    AssertEq(AudioProfile.FindExplicitAlternate(s,stamp,rows,cross,Shared48()),3);
+    AssertEq(AudioProfile.FindExplicitAlternate(s,stamp,rows,p,Shared48()),-1);
+    AssertEq(AudioProfile.FindExplicitAlternate(s,stamp,rows,cross,high),0);
+    rows.Push(P(352800,2,3,3,24,24,3,18,2)); rows.Push(P(384000,2,3,3,24,24,3,18,2));
+    AssertEq(AudioProfile.FindExact(s,stamp,rows,high),5);
+}
+@Test fn CompleteSnapshotAndStaleAuthority(){
+    const rows=Rows();const s=Current();const p=Hi96();
+    AssertEq(AudioProfile.FindExact(s,S(5,8,12,5,2,21,9),rows,p),-1);
+    AssertEq(AudioProfile.FindExact(s,S(4,9,12,5,2,21,9),rows,p),-1);
+    AssertEq(AudioProfile.FindExact(s,S(4,8,13,5,2,21,9),rows,p),-1);
+    AssertEq(AudioProfile.FindExact(s,S(4,8,12,6,2,21,9),rows,p),-1);
+    AssertEq(AudioProfile.FindExact(s,S(4,8,12,5,1,21,9),rows,p),-1);
+    AssertEq(AudioProfile.FindExact(s,S(4,8,12,5,2,22,9),rows,p),-1);
+    AssertEq(AudioProfile.FindExact(s,S(4,8,12,5,2,21,10),rows,p),-1);
+    rows.Push(P(96000,2,3,3,24,24,3,19,2));AssertEq(AudioProfile.FindExact(s,s,rows,p),-1);
+    const duplicate=Rows();duplicate.Push(Hi96());AssertEq(AudioProfile.FindExact(s,s,duplicate,p),-1);
+    const empty:List<AudioProfile.Profile> = List.New();AssertEq(AudioProfile.FindExact(s,s,empty,p),-1);
+    for i in 0..65 {empty.Push(P(96000+i,2,3,3,24,24,3,18,2));}
+    AssertEq(AudioProfile.FindExact(s,s,empty,p),-1);
+}
+@Test fn RationalClockExactAndOverflow(){
+    const s=Current();const p=P(44100,2,3,3,24,24,1,6,2);const h=Hi192();
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,p,0,0,1),22675);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,p,0,0,2),45351);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,p,0,0,44100),1000000000);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,h,10,17,11),5225);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,h,10,17,192010),1000000017);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,h,0,9223372036854775807,0),9223372036854775807);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,h,0,9223372036854775807,1),-1);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,h,0,0,9223372036854775807),-1);
+    AssertEq(AudioProfile.FrameNanoseconds(s,s,h,10,0,9),-1);
+    AssertEq(AudioProfile.FrameNanoseconds(s,S(4,8,12,5,2,21,10),h,0,0,1),-1);
+}
+@Test fn ClockContinuityDiscontinuityAndInputScope(){
+    const s=Current();const p=Hi192();const q=Hi96();
+    Assert(AudioProfile.IsContinuousBlock(s,s,p,p,7,9,100,120,4,5,AudioProfile.Continuous));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,q,7,9,100,120,4,5,AudioProfile.Continuous));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,7,10,100,120,4,5,AudioProfile.Continuous));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,7,9,100,99,4,5,AudioProfile.Continuous));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,7,9,100,120,4,6,AudioProfile.Continuous));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,7,9,100,120,4,5,AudioProfile.Gap));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,7,9,100,120,4,5,AudioProfile.ClockReset));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,9223372036854775807,0,0,0,4,5,AudioProfile.Continuous));
+    Assert(!AudioProfile.IsContinuousBlock(s,s,p,p,7,9,100,120,9223372036854775807,1,AudioProfile.Continuous));
+    const input=S(4,8,12,5,AudioProfile.Input,21,9);
+    Assert(!AudioProfile.IsContinuousBlock(input,s,p,p,7,9,100,120,4,5,AudioProfile.Continuous));
+    AssertEq(AudioProfile.FindExact(input,input,Rows(),p),2);
+}
