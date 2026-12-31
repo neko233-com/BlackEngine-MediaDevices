@@ -1,0 +1,149 @@
+import "../src/MediaDevices.wang" as MediaDevices;
+
+fn ProviderIdentity(provider: string, generation: int64) -> MediaDevices.DeviceIdentity {
+    return new MediaDevices.DeviceIdentity {
+        Provider: provider, Identifier: "SensorA", Generation: generation
+    };
+}
+
+fn ProviderReading(device: MediaDevices.DeviceIdentity, source: MediaDevices.EnumGyroscopeProviderSource,
+    units: MediaDevices.EnumGyroscopeUnits, sequence: int64, acquisition: int64,
+    observation: int64, x: float64, y: float64, z: float64) -> MediaDevices.GyroscopeProviderReading {
+    const snapshot = new MediaDevices.DeviceIdentity {
+        Provider: device.Provider, Identifier: device.Identifier, Generation: device.Generation
+    };
+    return new MediaDevices.GyroscopeProviderReading {
+        Device: snapshot, Source: source, Units: units, Sequence: sequence,
+        AcquisitionTimestampNanoseconds: acquisition, HostObservationTimestampNanoseconds: observation,
+        AngularVelocityX: x, AngularVelocityY: y, AngularVelocityZ: z
+    };
+}
+
+@Test
+fn GyroscopeProviderUnitsAndRightHandedMapping() {
+    const windows = ProviderIdentity("Windows", 1);
+    const apple = ProviderIdentity("Apple", 1);
+    const winSource = MediaDevices.EnumGyroscopeProviderSource.WindowsDeviceGyrometer;
+    const appleSource = MediaDevices.EnumGyroscopeProviderSource.AppleGameController;
+    const degrees = MediaDevices.EnumGyroscopeUnits.DegreesPerSecond;
+    const radians = MediaDevices.EnumGyroscopeUnits.RadiansPerSecond;
+    const axes = MediaDevices.EnumGyroscopeMounting.NaturalDeviceAxes;
+    const clocks = MediaDevices.EnumGyroscopeClockProvenance.AcquisitionAndHostObservation;
+    const win = MediaDevices.CreateGyroscopeProviderNormalizer(windows, winSource, degrees, axes, clocks);
+    const mac = MediaDevices.CreateGyroscopeProviderNormalizer(apple, appleSource, radians, axes, clocks);
+    Assert(win.IsConfigurationSupported());
+    Assert(mac.IsConfigurationSupported());
+    const wr = ProviderReading(windows, winSource, degrees, 1, 100, 10, 90.0, -180.0, 0.0);
+    const ar = ProviderReading(apple, appleSource, radians, 1, 200, 20, 1.5707963267948966, -3.141592653589793, 0.0);
+    Assert(win.CanAccept(wr));
+    Assert(mac.CanAccept(ar));
+    const w = win.AcceptChecked(wr);
+    const a = mac.AcceptChecked(ar);
+    Assert(w.Sample.AngularVelocityX == a.Sample.AngularVelocityX);
+    Assert(w.Sample.AngularVelocityY == a.Sample.AngularVelocityY);
+    Assert(w.Sample.AngularVelocityZ == a.Sample.AngularVelocityZ);
+    Assert(w.Sample.AngularVelocityX == 1.5707963267948966);
+    Assert(w.Sample.AngularVelocityY == -3.141592653589793);
+    AssertEq(w.Sample.TimestampNanoseconds, 100);
+    AssertEq(w.HostObservationTimestampNanoseconds, 10);
+    Assert(w.ClockProvenance == clocks);
+    Assert(w.Source == winSource);
+    const turn = MediaDevices.CreateGyroscopeProviderNormalizer(windows, winSource, degrees,
+        MediaDevices.EnumGyroscopeMounting.PositiveQuarterTurnAroundZ, clocks);
+    const tr = ProviderReading(windows, winSource, degrees, 1, 0, 0, 90.0, 0.0, 7.0);
+    Assert(turn.CanAccept(tr));
+    const rotated = turn.AcceptChecked(tr);
+    Assert(rotated.Sample.AngularVelocityX == 0.0);
+    Assert(rotated.Sample.AngularVelocityY == 1.5707963267948966);
+    Assert(rotated.Sample.AngularVelocityZ == 7.0 * 0.017453292519943295);
+}
+
+@Test
+fn GyroscopeProviderClockAndReconnectRetirement() {
+    const d = ProviderIdentity("Apple", 1);
+    const source = MediaDevices.EnumGyroscopeProviderSource.AppleGameController;
+    const units = MediaDevices.EnumGyroscopeUnits.RadiansPerSecond;
+    const axes = MediaDevices.EnumGyroscopeMounting.NaturalDeviceAxes;
+    const clocks = MediaDevices.EnumGyroscopeClockProvenance.AcquisitionAndHostObservation;
+    const adapter = MediaDevices.CreateGyroscopeProviderNormalizer(d, source, units, axes, clocks);
+    const first = ProviderReading(d, source, units, 1, 100, 10, 1.0, 0.0, 0.0);
+    const delayed = ProviderReading(d, source, units, 2, 101, 1000, 2.0, 0.0, 0.0);
+    const one = adapter.AcceptChecked(first);
+    AssertEq(one.Sample.TimestampNanoseconds, 100);
+    AssertEq(one.HostObservationTimestampNanoseconds, 10);
+    Assert(!adapter.CanAccept(first));
+    Assert(!adapter.CanAccept(ProviderReading(d, source, units, 2, 99, 1000, 2.0, 0.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(d, source, units, 2, 101, 9, 2.0, 0.0, 0.0)));
+    Assert(adapter.CanAccept(delayed));
+    const two = adapter.AcceptChecked(delayed);
+    AssertEq(two.AcquisitionTimestampNanoseconds, 101);
+    AssertEq(two.Sample.TimestampNanoseconds, 101);
+    AssertEq(two.HostObservationTimestampNanoseconds, 1000);
+    Assert(!adapter.Reconnect(ProviderIdentity("Apple", 2)));
+    Assert(!adapter.Disconnect(ProviderIdentity("Other", 1)));
+    Assert(adapter.Disconnect(d));
+    Assert(!adapter.IsActive());
+    Assert(!adapter.CanAccept(ProviderReading(d, source, units, 3, 102, 1001, 3.0, 0.0, 0.0)));
+    Assert(!adapter.Reconnect(d));
+    Assert(!adapter.Reconnect(ProviderIdentity("Other", 2)));
+    const renewed = ProviderIdentity("Apple", 2);
+    Assert(adapter.Reconnect(renewed));
+    Assert(!adapter.CanAccept(delayed));
+    const newReading = ProviderReading(renewed, source, units, 1, 5, 1, 4.0, 0.0, 0.0);
+    Assert(adapter.CanAccept(newReading));
+    const newObservation = adapter.AcceptChecked(newReading);
+    AssertEq(newObservation.Device.Generation, 2);
+    AssertEq(newObservation.Sample.Sequence, 1);
+    AssertEq(newObservation.Sample.TimestampNanoseconds, 5);
+    Assert(newObservation.Sample.AngularVelocityX == 4.0);
+}
+
+@Test
+fn GyroscopeProviderHostObservationAndUnsupportedRefusal() {
+    const device = ProviderIdentity("Apple", 1);
+    const source = MediaDevices.EnumGyroscopeProviderSource.AppleGameController;
+    const units = MediaDevices.EnumGyroscopeUnits.RadiansPerSecond;
+    const axes = MediaDevices.EnumGyroscopeMounting.NaturalDeviceAxes;
+    const clock = MediaDevices.EnumGyroscopeClockProvenance.HostObservationOnly;
+    const degrees = MediaDevices.EnumGyroscopeUnits.DegreesPerSecond;
+    const invalidSource = MediaDevices.EnumGyroscopeProviderSource.Unsupported;
+    const wrongSource = MediaDevices.EnumGyroscopeProviderSource.WindowsDeviceGyrometer;
+    const reading = ProviderReading(device, source, units, 1, -1, 10, 0.0, 1.0, 0.0);
+    const invalid = MediaDevices.CreateGyroscopeProviderNormalizer(device, invalidSource, units, axes, clock);
+    Assert(!invalid.IsConfigurationSupported());
+    Assert(!invalid.IsActive());
+    Assert(!invalid.CanAccept(reading));
+    Assert(!invalid.Reconnect(ProviderIdentity("Apple", 2)));
+    const mismatch = MediaDevices.CreateGyroscopeProviderNormalizer(device, source, degrees, axes, clock);
+    Assert(!mismatch.IsConfigurationSupported());
+    const reflected = MediaDevices.CreateGyroscopeProviderNormalizer(device, source, units,
+        MediaDevices.EnumGyroscopeMounting.Reflected, clock);
+    Assert(!reflected.IsConfigurationSupported());
+    const unknown = MediaDevices.CreateGyroscopeProviderNormalizer(device, source, units,
+        MediaDevices.EnumGyroscopeMounting.Unknown, clock);
+    Assert(!unknown.IsConfigurationSupported());
+    const display = MediaDevices.CreateGyroscopeProviderNormalizer(device, source, units,
+        MediaDevices.EnumGyroscopeMounting.DisplayTransformed, clock);
+    Assert(!display.IsConfigurationSupported());
+    const noClock = MediaDevices.CreateGyroscopeProviderNormalizer(device, source, units, axes,
+        MediaDevices.EnumGyroscopeClockProvenance.Unknown);
+    Assert(!noClock.IsConfigurationSupported());
+    const adapter = MediaDevices.CreateGyroscopeProviderNormalizer(device, source, units, axes, clock);
+    Assert(!adapter.CanAccept(ProviderReading(device, source, units, 0, -1, 10, 0.0, 1.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(device, source, units, 1, 0, 10, 0.0, 1.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(device, source, units, 1, -1, -1, 0.0, 1.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(device, wrongSource, units, 1, -1, 10, 0.0, 1.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(device, source, degrees, 1, -1, 10, 0.0, 1.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(ProviderIdentity("Other", 1), source, units, 1, -1, 10, 0.0, 1.0, 0.0)));
+    const nan = Math.Float64FromBits(0x7ff8000000000000 as uint64);
+    const infinity = Math.Float64FromBits(0x7ff0000000000000 as uint64);
+    Assert(!adapter.CanAccept(ProviderReading(device, source, units, 1, -1, 10, nan, 1.0, 0.0)));
+    Assert(!adapter.CanAccept(ProviderReading(device, source, units, 1, -1, 10, 0.0, infinity, 0.0)));
+    Assert(adapter.CanAccept(reading));
+    const observation = adapter.AcceptChecked(reading);
+    Assert(observation.ClockProvenance == clock);
+    AssertEq(observation.AcquisitionTimestampNanoseconds, -1);
+    AssertEq(observation.HostObservationTimestampNanoseconds, 10);
+    AssertEq(observation.Sample.TimestampNanoseconds, 10);
+    Assert(observation.Sample.AngularVelocityY == 1.0);
+}

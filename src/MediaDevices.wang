@@ -333,3 +333,179 @@ pub fn CreateMockDeviceRegistry(owner: int64, device: DeviceIdentity, kind: int3
         LastSequence: 0, LastTimestamp: -1
     };
 }
+
+// Pure adapter boundary for already delivered provider readings. These names
+// identify documented source contracts, not discovered hardware capabilities.
+pub enum EnumGyroscopeProviderSource {
+    Unsupported = 0, WindowsDeviceGyrometer = 1, AppleGameController = 2
+}
+
+pub enum EnumGyroscopeUnits {
+    Unknown = 0, RadiansPerSecond = 1, DegreesPerSecond = 2
+}
+
+pub enum EnumGyroscopeMounting {
+    Unknown = 0, NaturalDeviceAxes = 1, PositiveQuarterTurnAroundZ = 2, Reflected = 3, DisplayTransformed = 4
+}
+
+pub enum EnumGyroscopeClockProvenance {
+    Unknown = 0, AcquisitionAndHostObservation = 1, HostObservationOnly = 2
+}
+
+// Acquisition and host observation clocks have independent origins. -1 is the
+// only absent acquisition timestamp; it is not a substitute for time zero.
+pub class GyroscopeProviderReading {
+    readonly Device: DeviceIdentity;
+    readonly Source: EnumGyroscopeProviderSource;
+    readonly Units: EnumGyroscopeUnits;
+    readonly Sequence: int64;
+    readonly AcquisitionTimestampNanoseconds: int64;
+    readonly HostObservationTimestampNanoseconds: int64;
+    readonly AngularVelocityX: float64;
+    readonly AngularVelocityY: float64;
+    readonly AngularVelocityZ: float64;
+}
+
+// A successful observation only. Sample timestamp uses acquisition when
+// available, otherwise explicitly labelled host observation. Never compare
+// clock origins or infer hardware latency from these two timestamps.
+pub class GyroscopeObservation {
+    readonly Device: DeviceIdentity;
+    readonly Source: EnumGyroscopeProviderSource;
+    readonly ClockProvenance: EnumGyroscopeClockProvenance;
+    readonly AcquisitionTimestampNanoseconds: int64;
+    readonly HostObservationTimestampNanoseconds: int64;
+    readonly Sample: GyroscopeSample;
+}
+
+// One provider actor owns a normalizer. It has no OS permission, callback,
+// discovery, sampling or mock registry dependency; it retains no sample.
+pub class GyroscopeProviderNormalizer {
+    private Provider: string;
+    private Identifier: string;
+    private Generation: int64;
+    private Source: EnumGyroscopeProviderSource;
+    private Units: EnumGyroscopeUnits;
+    private Mounting: EnumGyroscopeMounting;
+    private ClockProvenance: EnumGyroscopeClockProvenance;
+    private Active: bool;
+    private LastSequence: int64;
+    private LastAcquisition: int64;
+    private LastObservation: int64;
+
+    pub fn IsConfigurationSupported() -> bool {
+        if (!IsValidDeviceParts(self.Provider, self.Identifier, self.Generation)) { return false; }
+        const unitsSupported =
+            (self.Source == EnumGyroscopeProviderSource.WindowsDeviceGyrometer &&
+                self.Units == EnumGyroscopeUnits.DegreesPerSecond) ||
+            (self.Source == EnumGyroscopeProviderSource.AppleGameController &&
+                self.Units == EnumGyroscopeUnits.RadiansPerSecond);
+        return unitsSupported &&
+            (self.Mounting == EnumGyroscopeMounting.NaturalDeviceAxes ||
+                self.Mounting == EnumGyroscopeMounting.PositiveQuarterTurnAroundZ) &&
+            (self.ClockProvenance == EnumGyroscopeClockProvenance.AcquisitionAndHostObservation ||
+                self.ClockProvenance == EnumGyroscopeClockProvenance.HostObservationOnly);
+    }
+
+    pub fn IsActive() -> bool { return self.Active && self.IsConfigurationSupported(); }
+
+    fn ResetCursor() {
+        self.LastSequence = 0;
+        self.LastAcquisition = -1;
+        self.LastObservation = -1;
+    }
+
+    pub fn Disconnect(device: DeviceIdentity) -> bool {
+        if (!self.IsActive() || device.Provider != self.Provider ||
+            device.Identifier != self.Identifier || device.Generation != self.Generation) { return false; }
+        self.Active = false;
+        self.ResetCursor();
+        return true;
+    }
+
+    // A reconnect requires explicit retirement and a strictly greater epoch
+    // for the same stable identity. A different clock contract needs a new
+    // normalizer after retirement, not an implicit change of units or axes.
+    pub fn Reconnect(device: DeviceIdentity) -> bool {
+        if (self.Active || !self.IsConfigurationSupported() ||
+            device.Provider != self.Provider || device.Identifier != self.Identifier ||
+            device.Generation <= self.Generation) { return false; }
+        self.Generation = device.Generation;
+        self.ResetCursor();
+        self.Active = true;
+        return true;
+    }
+
+    pub fn CanAccept(reading: GyroscopeProviderReading) -> bool {
+        if (!self.IsActive() || reading.Device.Provider != self.Provider ||
+            reading.Device.Identifier != self.Identifier || reading.Device.Generation != self.Generation ||
+            reading.Source != self.Source || reading.Units != self.Units ||
+            reading.Sequence <= self.LastSequence ||
+            reading.HostObservationTimestampNanoseconds < 0 ||
+            reading.HostObservationTimestampNanoseconds < self.LastObservation) { return false; }
+        if (self.ClockProvenance == EnumGyroscopeClockProvenance.AcquisitionAndHostObservation) {
+            if (reading.AcquisitionTimestampNanoseconds < 0 ||
+                reading.AcquisitionTimestampNanoseconds < self.LastAcquisition) { return false; }
+        } else {
+            if (reading.AcquisitionTimestampNanoseconds != -1) { return false; }
+        }
+        const x = reading.AngularVelocityX;
+        const y = reading.AngularVelocityY;
+        const z = reading.AngularVelocityZ;
+        return x - x == 0.0 && y - y == 0.0 && z - z == 0.0;
+    }
+
+    // Call CanAccept for an ordinary refusal. A misuse of this checked
+    // constructor panics before changing the cursor; failure never returns a
+    // fabricated zero-rate observation. No display-orientation transform.
+    pub fn AcceptChecked(reading: GyroscopeProviderReading) -> GyroscopeObservation {
+        if (!self.CanAccept(reading)) { Panic("Invalid gyroscope provider reading"); }
+        var scale: float64 = 1.0;
+        if (self.Units == EnumGyroscopeUnits.DegreesPerSecond) {
+            scale = 0.017453292519943295;
+        }
+        var x = reading.AngularVelocityX * scale;
+        var y = reading.AngularVelocityY * scale;
+        const z = reading.AngularVelocityZ * scale;
+        if (self.Mounting == EnumGyroscopeMounting.PositiveQuarterTurnAroundZ) {
+            const originalX = x;
+            x = -y;
+            y = originalX;
+        }
+        var timestamp = reading.HostObservationTimestampNanoseconds;
+        if (self.ClockProvenance == EnumGyroscopeClockProvenance.AcquisitionAndHostObservation) {
+            timestamp = reading.AcquisitionTimestampNanoseconds;
+        }
+        const sample = new GyroscopeSample {
+            TimestampNanoseconds: timestamp, Sequence: reading.Sequence,
+            AngularVelocityX: x, AngularVelocityY: y, AngularVelocityZ: z
+        };
+        if (!IsValidGyroscopeSample(sample)) { Panic("Invalid normalized gyroscope sample"); }
+        // Detach the immutable identity descriptor from the borrowed input.
+        const identity = new DeviceIdentity {
+            Provider: self.Provider, Identifier: self.Identifier, Generation: self.Generation
+        };
+        const observation = new GyroscopeObservation {
+            Device: identity, Source: self.Source, ClockProvenance: self.ClockProvenance,
+            AcquisitionTimestampNanoseconds: reading.AcquisitionTimestampNanoseconds,
+            HostObservationTimestampNanoseconds: reading.HostObservationTimestampNanoseconds,
+            Sample: sample
+        };
+        self.LastSequence = reading.Sequence;
+        self.LastAcquisition = reading.AcquisitionTimestampNanoseconds;
+        self.LastObservation = reading.HostObservationTimestampNanoseconds;
+        return observation;
+    }
+}
+
+// Creation describes mathematical admission only, not an open sensor. An
+// unsupported contract stays inactive; it cannot be reconnected or accepted.
+pub fn CreateGyroscopeProviderNormalizer(device: DeviceIdentity, source: EnumGyroscopeProviderSource,
+    units: EnumGyroscopeUnits, mounting: EnumGyroscopeMounting,
+    clock: EnumGyroscopeClockProvenance) -> GyroscopeProviderNormalizer {
+    return new GyroscopeProviderNormalizer {
+        Provider: device.Provider, Identifier: device.Identifier, Generation: device.Generation,
+        Source: source, Units: units, Mounting: mounting, ClockProvenance: clock,
+        Active: true, LastSequence: 0, LastAcquisition: -1, LastObservation: -1
+    };
+}
